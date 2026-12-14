@@ -1,0 +1,29 @@
+{
+  "name": "@iron_adamant/mnema",
+  "version": "0.1.0",
+  "description": "Launcher for the Mnema binaries: zero-dependency bitemporal semantic memory engine. The Rust build has no npm dependencies.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IronAdamant/Mnema.git"
+  },
+  "mcpName": "io.github.IronAdamant/mnema",
+  "bin": {
+    "mnema": "bin/mnema.js",
+    "mnema-mcp": "bin/mnema-mcp.js",
+    "mnema-serve": "bin/mnema-serve.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "optionalDependencies": {
+    "@iron_adamant/mnema-linux-x64": "0.1.0",
+    "@iron_adamant/mnema-linux-arm64": "0.1.0",
+    "@iron_adamant/mnema-darwin-x64": "0.1.0",
+    "@iron_adamant/mnema-darwin-arm64": "0.1.0",
+    "@iron_adamant/mnema-windows-x64": "0.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

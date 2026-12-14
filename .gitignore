@@ -3,3 +3,9 @@
 *.tmp
 *.wal
 *.snap
+npm/*/mnema
+npm/*/mnema.exe
+npm/*/mnema-mcp
+npm/*/mnema-mcp.exe
+npm/*/mnema-serve
+npm/*/mnema-serve.exe

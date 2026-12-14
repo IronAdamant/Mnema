@@ -1,16 +1,35 @@
-# Builds all five release binary bundles and publishes a GitHub Release with SHA256SUMS.
-# Runs only on pushed v* tags. Nothing in this file runs on pull requests.
+# Builds the five release binaries, publishes a GitHub Release with checksums,
+# then publishes the npm packages and lists the server in the MCP Registry.
+# A tag push runs the whole workflow.
+# workflow_dispatch runs only the npm and MCP Registry job against an existing release.
+# Nothing in this file runs on a pull request.
+#
+# npm auth, one of two ways:
+# - Repository secret NPM_TOKEN set: publish with that token. Needed for the
+#   first publish, because npm trusted publishing can only be configured on a
+#   package that already exists.
+# - NPM_TOKEN not set: npm trusted publishing (OIDC). Once every package has a
+#   trusted publisher (repo IronAdamant/Mnema, workflow release.yml), delete
+#   the secret; a stale token overrides OIDC and fails with E404.
+# Either way packages are published with --provenance.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub Release tag to publish to npm, such as v0.1.0
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build:
+    if: github.event_name == 'push'
     name: ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -64,6 +83,7 @@ jobs:
             dist/${{ matrix.asset }}.sha256
 
   github-release:
+    if: github.event_name == 'push'
     name: GitHub Release
     needs: build
     runs-on: ubuntu-latest
@@ -85,10 +105,186 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           repo="${GITHUB_REPOSITORY}"
-          notes="Mnema ${tag}. Verify SHA256SUMS before installing. Binaries: linux x64, linux arm64, macOS x64, macOS arm64, Windows x64. Each archive contains mnema, mnema-mcp, and mnema-serve."
+          notes="Mnema ${tag}. Verify SHA256SUMS before installing. Binaries: linux x64, linux arm64, macOS x64, macOS arm64, Windows x64. Each archive contains mnema, mnema-mcp, and mnema-serve. npm publish of @iron_adamant/mnema and the five @iron_adamant/mnema-<os>-<arch> packages follows this job via trusted publishing (OIDC) in this workflow file. Scoped packages are published with --access public --provenance."
           if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
             echo "release ${tag} already exists"
             gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --repo "$repo" --clobber
           else
             gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS --repo "$repo" --title "$tag" --notes "$notes"
           fi
+
+  npm:
+    name: npm registry
+    needs: github-release
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.github-release.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+          scope: "@iron_adamant"
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@^11.5.1 && npm --version
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Download the existing release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+          case "$tag" in
+            v[A-Za-z0-9._+-]*)
+              case "$tag" in
+                *[!A-Za-z0-9._+-]*) echo "tag has unexpected characters"; exit 1 ;;
+              esac
+              ;;
+            *) echo "tag must look like v0.1.0"; exit 1 ;;
+          esac
+          mkdir -p dist
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          printf '%s\n' "$tag" > dist/release-tag.txt
+      - name: Publish platform packages, then the wrapper
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          use_oidc=1
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="${NPM_TOKEN}"
+            if npm whoami >/dev/null 2>&1; then
+              echo "npm auth: NPM_TOKEN secret"; use_oidc=0
+            else
+              echo "::warning::NPM_TOKEN is set but npm rejects it (expired or revoked); using trusted publishing (OIDC). Delete the stale secret."
+            fi
+          fi
+          if [ "$use_oidc" = 1 ]; then
+            echo "npm auth: trusted publishing (OIDC)"
+            unset NODE_AUTH_TOKEN NPM_TOKEN || true
+            if [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "${NPM_CONFIG_USERCONFIG}" ]; then
+              sed -i '/_authToken/d' "${NPM_CONFIG_USERCONFIG}" || true
+            fi
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$(cat dist/release-tag.txt)"
+          else
+            tag="${REF_NAME}"
+          fi
+          version="${tag#v}"
+          publish() {
+            dir="$1"
+            case "$dir" in
+              ./npm/*) ;;
+              *) echo "refusing to publish a path npm would treat as a git repo: $dir"; exit 1 ;;
+            esac
+            name="$(npm pkg get name --prefix "$dir" | tr -d '"')"
+            if npm view "${name}@${version}" version >/dev/null 2>&1; then
+              echo "${name}@${version} is already published"
+              return 0
+            fi
+            npm pkg set repository.type=git repository.url="git+https://github.com/IronAdamant/Mnema.git" --prefix "$dir"
+            npm publish --access public --provenance "$dir"
+          }
+          publish_asset() {
+            asset="$1"
+            pkg="$2"
+            dir="./npm/${pkg}"
+            tar -xzf "dist/${asset}.tar.gz" -C "$dir" --strip-components=1
+            npm pkg set version="${version}" --prefix "$dir"
+            publish "$dir"
+          }
+          publish_asset mnema-linux-x64 mnema-linux-x64
+          publish_asset mnema-linux-arm64 mnema-linux-arm64
+          publish_asset mnema-macos-x64 mnema-darwin-x64
+          publish_asset mnema-macos-arm64 mnema-darwin-arm64
+          publish_asset mnema-windows-x64 mnema-windows-x64
+          node -e '
+            const fs = require("fs");
+            const path = "npm/mnema/package.json";
+            const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
+            const version = process.argv[1];
+            pkg.version = version;
+            for (const key of Object.keys(pkg.optionalDependencies || {})) {
+              pkg.optionalDependencies[key] = version;
+            }
+            fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
+          ' "$version"
+          publish ./npm/mnema
+
+  # Lists the server in the official MCP Registry (registry.modelcontextprotocol.io).
+  # Auth is GitHub OIDC: the namespace io.github.IronAdamant is proven by this
+  # workflow running in an IronAdamant repo. No secret. The registry checks that
+  # the npm package's mcpName equals server.json's name, so this runs after npm.
+  mcp-registry:
+    name: MCP Registry
+    needs: npm
+    if: always() && needs.npm.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.21
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - name: server.json version matches the tag
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          want="${TAG#v}"
+          got="$(jq -r .version server.json)"
+          pkg="$(jq -r '.packages[0].version' server.json)"
+          if [ "$got" != "$want" ] || [ "$pkg" != "$want" ]; then
+            echo "server.json says ${got} (package ${pkg}), tag says ${want}"
+            exit 1
+          fi
+      - name: Wait until npm serves this version
+        run: |
+          set -euo pipefail
+          pkg="$(jq -r '.packages[0].identifier' server.json)"
+          ver="$(jq -r '.packages[0].version' server.json)"
+          for i in $(seq 1 60); do
+            if curl -fsS "https://registry.npmjs.org/${pkg/\//%2f}" | jq -e --arg v "$ver" '.versions[$v]' >/dev/null; then
+              echo "${pkg}@${ver} is live"; exit 0
+            fi
+            echo "waiting for ${pkg}@${ver} on npm (${i}/60)"; sleep 30
+          done
+          echo "${pkg}@${ver} not served by npm after 30 minutes"; exit 1
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+      - name: Log in with GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+      - name: Publish server.json
+        run: ./mcp-publisher publish
