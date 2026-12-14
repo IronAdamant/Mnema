@@ -739,7 +739,7 @@ model_path = "/etc/passwd"
     let prose_comment = format!(
         "// Review comment referencing ^{} and short prefix ^{} from git commit ^deadbeef1234 without superseding anything.\n{}",
         base.id,
-        &base.id[..12],
+        &base.id[..23],
         base_excerpt
     );
     let prose_rec = remember(
@@ -843,7 +843,7 @@ model_path = "/etc/passwd"
             content: "Valid refinement citing Wikifier parent-root guard".into(),
             room: Some("ops:wikifier".into()),
             links: vec![LinkInput {
-                target: base.id[..12].to_string(),
+                target: base.id[..23].to_string(),
                 edge_type: EdgeType::Refines,
             }],
             ..RememberRequest::default()

@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::types::{
     now_ms, AuthorType, DocChunk, DocumentRecord, EdgeType, FederatedRef, MaintenanceRun,
@@ -593,6 +592,7 @@ fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
+        use std::time::Duration;
         let pid_str = pid.to_string();
         match crate::velum::os_tools::run_with_deadline(
             "kill",

@@ -649,8 +649,8 @@ mod tests {
         // Prefix-resolved + idempotent memory link.
         let e1 = link_memories(
             &mut store,
-            &m1.id[..12],
-            &m2.id[..12],
+            &m1.id[..23],
+            &m2.id[..23],
             EdgeType::Supports,
             Some("evidence".into()),
         )
@@ -702,7 +702,7 @@ mod tests {
         )));
 
         // Depth-2 BFS walk reaches m1, m2, m3 + doc edge + atlas edge!
-        let walk = related_walk(&store.snapshot, &m1.id[..12], 2, 20).expect("related_walk");
+        let walk = related_walk(&store.snapshot, &m1.id[..23], 2, 20).expect("related_walk");
         let mems = walk.get("memories").and_then(|v| v.as_array()).unwrap();
         assert_eq!(mems.len(), 3);
         assert_eq!(

@@ -1847,7 +1847,7 @@ mod tests {
 
         // Enable require_links and satisfy atomically with prefix-resolved Supersedes!
         cfg.write_policy.require_links = true;
-        let prefix = old.id[..12].to_string();
+        let prefix = old.id[..23].to_string();
         let replacement = remember(
             &mut store,
             &cfg,
@@ -2137,7 +2137,7 @@ mod tests {
         assert!(tombstone_list(&store.snapshot).is_empty());
 
         // Provenance report includes timeline & metadata.
-        let prov = provenance_report(&store.snapshot, &m1.id[..12]).expect("provenance");
+        let prov = provenance_report(&store.snapshot, &m1.id[..23]).expect("provenance");
         assert_eq!(
             prov.get("id").and_then(|v| v.as_str()),
             Some(m1.id.as_str())
