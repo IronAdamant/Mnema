@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.IronAdamant/mnema",
+  "title": "Mnema",
+  "description": "Zero-dependency bitemporal semantic memory with vector/fuzzy search and Mem-Harness tandem recall.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/IronAdamant/Mnema",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@iron_adamant/mnema",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the stdio MCP server. Same process as mnema-mcp."
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

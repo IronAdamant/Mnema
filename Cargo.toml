@@ -1,0 +1,30 @@
+# Mnema: zero-dependency std-only Rust bitemporal vector + gated-fuzzy + tandem federated memory engine.
+# `publish` stays false until the crate name is checked on crates.io.
+[package]
+name = "mnema"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "MIT"
+publish = false
+description = "Zero-dependency std-only Rust long-term bitemporal semantic memory with quantized/HNSW vector search, pure-std Transformer inference, gated fuzzy rescue, and read-only Mem-Harness tandem recall."
+readme = "README.md"
+repository = "https://github.com/IronAdamant/Mnema"
+autobins = false
+default-run = "mnema"
+
+[dependencies]
+
+[dev-dependencies]
+
+[[bin]]
+name = "mnema"
+path = "src/main.rs"
+
+[[bin]]
+name = "mnema-mcp"
+path = "src/bin/mnema_mcp.rs"
+
+[[bin]]
+name = "mnema-serve"
+path = "src/bin/mnema_serve.rs"
