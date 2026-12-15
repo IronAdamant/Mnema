@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 (2026-12-15)
+
+### Windows Adversarial Hardening Fixes
+- **`src/store.rs` (Windows lock exclusivity):** Enforced `share_mode` lock exclusivity for `store.lock` on Windows so concurrent writers cannot race on the lockfile.
+- **`src/config.rs` & `src/tandem.rs` (`USERPROFILE` discovery):** Added `USERPROFILE` fallback for home directory and Mem-Harness tandem store discovery on Windows.
+- **`src/cli.rs` & `src/server.rs` (read-only Contract 1 `ready --json`):** Fixed read-only `ready --json` reporting and status parity on Windows.
+
 ## 0.1.0 (2026-12-14)
 
 Initial clean-room, zero-dependency, pure-`std` Rust release (`rust-version = "1.83"`, `#![forbid(unsafe_code)]`, `Cargo.lock == 1` package, Schema v1, embedded `Velum` core stamp `4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae`).
