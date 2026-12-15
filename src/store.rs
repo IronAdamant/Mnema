@@ -52,6 +52,51 @@ impl Drop for LockGuard {
     }
 }
 
+/// RAII guard for a per-operation write lock acquired via [`MnemaStore::lock_for_write`].
+pub struct WriteLockToken(#[allow(dead_code)] LockGuard);
+
+#[cfg(unix)]
+fn file_stamp(path: &Path) -> (u64, u128, u64) {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(m) => {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), ns, m.ino())
+        }
+        Err(_) => (0, 0, 0),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_stamp(path: &Path) -> (u64, u128, u64) {
+    match fs::metadata(path) {
+        Ok(m) => {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), ns, 0)
+        }
+        Err(_) => (0, 0, 0),
+    }
+}
+
+type DiskStamp = ((u64, u128, u64), (u64, u128, u64));
+
+fn dir_disk_stamp(home_dir: &Path) -> DiskStamp {
+    (
+        file_stamp(&home_dir.join("state.snap")),
+        file_stamp(&home_dir.join("state.wal")),
+    )
+}
+
 /// Crash-safe ACID store wrapping an in-memory [`StoreSnapshot`].
 pub struct MnemaStore {
     pub home_dir: PathBuf,
@@ -61,6 +106,7 @@ pub struct MnemaStore {
     last_lsn: u64,
     wal_frames: usize,
     wal_bytes: u64,
+    disk_stamp: DiskStamp,
     _lock: Option<LockGuard>,
 }
 
@@ -81,6 +127,7 @@ impl MnemaStore {
         let (wal_frames, wal_bytes, last_lsn) =
             replay_wal_file(&wal_path, &mut snapshot, snap_lsn, true)?;
         let committed = snapshot.clone();
+        let disk_stamp = dir_disk_stamp(home_dir);
 
         Ok(Self {
             home_dir: home_dir.to_path_buf(),
@@ -90,7 +137,38 @@ impl MnemaStore {
             last_lsn,
             wal_frames,
             wal_bytes,
+            disk_stamp,
             _lock: Some(lock),
+        })
+    }
+
+    /// Open a read-write `MnemaStore` WITHOUT holding a process-lifetime `store.lock`.
+    ///
+    /// Designed for long-lived multi-session servers (`mnema-mcp`) that acquire
+    /// `store.lock` strictly per write operation via [`Self::lock_for_write`] and
+    /// refresh reads via [`Self::refresh_if_changed`]. Never creates directories or
+    /// `store.lock` on startup.
+    pub fn open_unlocked(home_dir: &Path) -> Result<Self, String> {
+        let snap_path = home_dir.join("state.snap");
+        let wal_path = home_dir.join("state.wal");
+
+        let (mut snapshot, snap_lsn) = load_snapshot_file(&snap_path)?.unwrap_or_default();
+
+        let (wal_frames, wal_bytes, last_lsn) =
+            replay_wal_file(&wal_path, &mut snapshot, snap_lsn, false)?;
+        let committed = snapshot.clone();
+        let disk_stamp = dir_disk_stamp(home_dir);
+
+        Ok(Self {
+            home_dir: home_dir.to_path_buf(),
+            snapshot,
+            readonly: false,
+            committed,
+            last_lsn,
+            wal_frames,
+            wal_bytes,
+            disk_stamp,
+            _lock: None,
         })
     }
 
@@ -105,6 +183,7 @@ impl MnemaStore {
         let (wal_frames, wal_bytes, last_lsn) =
             replay_wal_file(&wal_path, &mut snapshot, snap_lsn, false)?;
         let committed = snapshot.clone();
+        let disk_stamp = dir_disk_stamp(home_dir);
 
         Ok(Self {
             home_dir: home_dir.to_path_buf(),
@@ -114,8 +193,71 @@ impl MnemaStore {
             last_lsn,
             wal_frames,
             wal_bytes,
+            disk_stamp,
             _lock: None,
         })
+    }
+
+    /// Reload snapshot + WAL from disk if `state.snap` or `state.wal` changed since
+    /// the last load/commit. Returns `Ok(true)` when state was reloaded.
+    pub fn refresh_if_changed(&mut self) -> Result<bool, String> {
+        let cur = dir_disk_stamp(&self.home_dir);
+        if cur == self.disk_stamp {
+            return Ok(false);
+        }
+        self.reload_internal(false)?;
+        Ok(true)
+    }
+
+    /// Acquire `store.lock` for one write operation with bounded backoff up to `wait`,
+    /// then reload any external commits from disk before returning the RAII token.
+    pub fn lock_for_write(
+        &mut self,
+        wait: std::time::Duration,
+    ) -> Result<(WriteLockToken, bool), String> {
+        if self.readonly {
+            return Err("cannot lock_for_write: store opened read-only".to_string());
+        }
+        fs::create_dir_all(&self.home_dir).map_err(|e| {
+            format!(
+                "failed to create store dir '{}': {e}",
+                self.home_dir.display()
+            )
+        })?;
+        let guard = acquire_lock_with_retry(&self.home_dir, wait)?;
+        let cur = dir_disk_stamp(&self.home_dir);
+        let needs_wal_trunc = cur.1 .0 > self.wal_bytes;
+        let reloaded = if cur != self.disk_stamp || needs_wal_trunc {
+            self.reload_internal(true)?;
+            true
+        } else {
+            false
+        };
+        Ok((WriteLockToken(guard), reloaded))
+    }
+
+    fn reload_internal(&mut self, recover_torn: bool) -> Result<(), String> {
+        let snap_path = self.home_dir.join("state.snap");
+        let wal_path = self.home_dir.join("state.wal");
+        for attempt in 0..4 {
+            let snap_before = file_stamp(&snap_path);
+            let (mut snapshot, snap_lsn) = load_snapshot_file(&snap_path)?.unwrap_or_default();
+            let (wal_frames, wal_bytes, last_lsn) =
+                replay_wal_file(&wal_path, &mut snapshot, snap_lsn, recover_torn)?;
+            let snap_after = file_stamp(&snap_path);
+            if snap_after != snap_before && attempt < 3 {
+                continue;
+            }
+            let committed = snapshot.clone();
+            self.snapshot = snapshot;
+            self.committed = committed;
+            self.last_lsn = last_lsn;
+            self.wal_frames = wal_frames;
+            self.wal_bytes = wal_bytes;
+            self.disk_stamp = dir_disk_stamp(&self.home_dir);
+            return Ok(());
+        }
+        unreachable!()
     }
 
     /// Append a durable CRC32C WAL frame capturing `(op, payload)` plus a compact lossless
@@ -149,6 +291,7 @@ impl MnemaStore {
         self.wal_frames += 1;
         self.wal_bytes = self.wal_bytes.saturating_add(encoded.len() as u64);
         sync_committed_snapshot(&mut self.committed, &self.snapshot);
+        self.disk_stamp = dir_disk_stamp(&self.home_dir);
 
         if self.wal_frames >= COMPACT_WAL_FRAMES || self.wal_bytes >= COMPACT_WAL_BYTES {
             self.compact()?;
@@ -175,6 +318,7 @@ impl MnemaStore {
         self.wal_frames = 0;
         self.wal_bytes = 0;
         self.committed = self.snapshot.clone();
+        self.disk_stamp = dir_disk_stamp(&self.home_dir);
         Ok(())
     }
 
@@ -507,6 +651,28 @@ impl MnemaStore {
 // ============================================================================
 // Advisory Lockfile with Stale PID Detection & Zero-Window Rename Handoff
 // ============================================================================
+
+fn acquire_lock_with_retry(
+    home_dir: &Path,
+    wait: std::time::Duration,
+) -> Result<LockGuard, String> {
+    let start = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(2);
+    loop {
+        match acquire_lock(home_dir) {
+            Ok(g) => return Ok(g),
+            Err(e) => {
+                let retryable =
+                    e.contains("locked by") || e.contains("concurrent lock handoff lost");
+                if !retryable || start.elapsed() >= wait {
+                    return Err(e);
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
 
 fn acquire_lock(home_dir: &Path) -> Result<LockGuard, String> {
     let lock_path = home_dir.join("store.lock");
@@ -2363,5 +2529,71 @@ mod tests {
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn open_unlocked_per_op_write_lock_and_refresh() {
+        let dir = temp_home("unlocked");
+        assert!(!dir.exists());
+
+        // Opening two unlocked handles on an absent directory creates nothing and no store.lock.
+        let mut s1 = MnemaStore::open_unlocked(&dir).unwrap();
+        let mut s2 = MnemaStore::open_unlocked(&dir).unwrap();
+        assert!(!dir.exists());
+        assert!(!dir.join("store.lock").exists());
+
+        // s1 acquires per-op write lock, writes mem-1, releases lock.
+        {
+            let (_tok, reloaded) = s1
+                .lock_for_write(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert!(!reloaded);
+            assert!(dir.join("store.lock").exists());
+            s1.snapshot.memories.insert(
+                "mem-1".into(),
+                make_memory("mem-1", "First concurrent item"),
+            );
+            s1.commit_frame("remember", &JsonValue::Null).unwrap();
+        }
+        assert!(!dir.join("store.lock").exists());
+
+        // s2 observes the write via refresh_if_changed.
+        assert!(s2.refresh_if_changed().unwrap());
+        assert!(s2.snapshot.memories.contains_key("mem-1"));
+        assert!(!s2.refresh_if_changed().unwrap());
+
+        // Append torn bytes to WAL and verify s2 heals them on lock_for_write.
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(dir.join("state.wal"))
+                .unwrap();
+            f.write_all(b"MWAL\x10\x00\x00\x00torn").unwrap();
+        }
+        {
+            let (_tok, reloaded) = s2
+                .lock_for_write(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert!(reloaded);
+            s2.snapshot.memories.insert(
+                "mem-2".into(),
+                make_memory("mem-2", "Second concurrent item"),
+            );
+            s2.commit_frame("remember", &JsonValue::Null).unwrap();
+        }
+        assert!(!dir.join("store.lock").exists());
+
+        // s1 reloads both items on its next lock_for_write.
+        {
+            let (_tok, reloaded) = s1
+                .lock_for_write(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert!(reloaded);
+            assert_eq!(s1.snapshot.memories.len(), 2);
+            assert!(s1.snapshot.memories.contains_key("mem-1"));
+            assert!(s1.snapshot.memories.contains_key("mem-2"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

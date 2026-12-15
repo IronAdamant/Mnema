@@ -1261,3 +1261,161 @@ fn cli_remember_link_related_smoke() {
         edge_type: EdgeType::RelatedTo,
     };
 }
+
+/// Concurrent read-write `MnemaMcpServer` instances and live `mnema-mcp` subprocesses
+/// share `MNEMA_HOME` cleanly via per-operation `store.lock` acquisition, without blocking
+/// `mnema ready` or sibling sessions, and `mnema-mcp --version` prints its version.
+#[test]
+fn concurrent_mcp_servers_and_cli_share_home_without_lock_collision() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let home = temp_dir("mcp-concurrent");
+    let _guard = Cleanup(home.clone());
+
+    let cfg_a = MnemaConfig::verbatim_default(home.clone());
+    let cfg_b = MnemaConfig::verbatim_default(home.clone());
+
+    let srv_a = MnemaMcpServer::open_with_embedder(
+        cfg_a,
+        Access::ReadWrite,
+        Arc::new(LexicalHashEmbedder::new()),
+    )
+    .expect("open srv_a");
+    let srv_b = MnemaMcpServer::open_with_embedder(
+        cfg_b,
+        Access::ReadWrite,
+        Arc::new(LexicalHashEmbedder::new()),
+    )
+    .expect("open srv_b simultaneously");
+    assert!(
+        !home.join("store.lock").exists(),
+        "opening mnema-mcp must not hold a process-lifetime store.lock"
+    );
+
+    // Server A writes memory A -> lock released immediately -> Server B recalls it.
+    let rem_a = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"Quantum annealing calibration note alpha","room":"lab:a"}}}"#;
+    let resp_a = srv_a.dispatch_line(rem_a).expect("remember A response");
+    assert!(
+        resp_a.contains("Quantum annealing calibration note alpha"),
+        "unexpected remember A response: {resp_a}"
+    );
+    assert!(
+        !home.join("store.lock").exists(),
+        "store.lock must be released after remember A"
+    );
+
+    let rec_b = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mnema_recall","arguments":{"query":"Quantum annealing calibration"}}}"#;
+    let resp_rec_b = srv_b.dispatch_line(rec_b).expect("recall B response");
+    assert!(
+        resp_rec_b.contains("Quantum annealing calibration note alpha"),
+        "Server B must observe Server A's commit: {resp_rec_b}"
+    );
+
+    // Server B writes memory B -> Server A observes count=2 via recall and mnema://stats.
+    let rem_b = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"Superconducting flux calibration note beta","room":"lab:b"}}}"#;
+    let resp_b = srv_b.dispatch_line(rem_b).expect("remember B response");
+    assert!(resp_b.contains("Superconducting flux calibration note beta"));
+    assert!(!home.join("store.lock").exists());
+
+    let stats_a =
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"mnema://stats"}}"#;
+    let resp_stats_a = srv_a.dispatch_line(stats_a).expect("stats A response");
+    assert!(
+        resp_stats_a.contains("\\\"memories\\\": 2") || resp_stats_a.contains("\"memories\": 2"),
+        "Server A mnema://stats must refresh to 2 memories: {resp_stats_a}"
+    );
+
+    // Verify `mnema-mcp --version`.
+    let bin = env!("CARGO_BIN_EXE_mnema-mcp");
+    let ver_out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("run mnema-mcp --version");
+    assert!(ver_out.status.success());
+    let ver_str = String::from_utf8_lossy(&ver_out.stdout);
+    assert!(
+        ver_str.trim().starts_with("mnema-mcp "),
+        "unexpected --version output: {ver_str}"
+    );
+
+    // Spawn TWO live `mnema-mcp` subprocesses concurrently against the same `home`.
+    let mut p1 = Command::new(bin)
+        .args(["--home", &home.display().to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mnema-mcp #1");
+    let mut p2 = Command::new(bin)
+        .args(["--home", &home.display().to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mnema-mcp #2");
+
+    let mut in1 = p1.stdin.take().unwrap();
+    let mut out1 = BufReader::new(p1.stdout.take().unwrap());
+    let mut in2 = p2.stdin.take().unwrap();
+    let mut out2 = BufReader::new(p2.stdout.take().unwrap());
+
+    let init_line = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+    writeln!(in1, "{init_line}").unwrap();
+    in1.flush().unwrap();
+    writeln!(in2, "{init_line}").unwrap();
+    in2.flush().unwrap();
+
+    let mut line1 = String::new();
+    let mut line2 = String::new();
+    out1.read_line(&mut line1).unwrap();
+    out2.read_line(&mut line2).unwrap();
+    assert!(line1.contains("mnema-mcp"), "p1 init failed: {line1}");
+    assert!(line2.contains("mnema-mcp"), "p2 init failed: {line2}");
+
+    // While BOTH `mnema-mcp` processes remain alive, `mnema ready --json` succeeds cleanly!
+    let (code, ready_out, err) = run_cli_captured(&[
+        "--home".into(),
+        home.display().to_string(),
+        "ready".into(),
+        "--json".into(),
+    ]);
+    assert_eq!(code, 0, "mnema ready failed while mnema-mcp alive: {err}");
+    assert!(
+        ready_out.contains("\"ready\": true") || ready_out.contains("\"ready\":true"),
+        "unexpected ready output: {ready_out}"
+    );
+
+    // Subprocess #1 writes; subprocess #2 reads it immediately.
+    writeln!(
+        in1,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"mnema_remember","arguments":{{"content":"Subprocess one durable handoff memory"}}}}}}"#
+    )
+    .unwrap();
+    in1.flush().unwrap();
+    line1.clear();
+    out1.read_line(&mut line1).unwrap();
+    assert!(
+        line1.contains("Subprocess one durable handoff memory"),
+        "p1 remember failed: {line1}"
+    );
+
+    writeln!(
+        in2,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"mnema_recall","arguments":{{"query":"Subprocess one durable handoff"}}}}}}"#
+    )
+    .unwrap();
+    in2.flush().unwrap();
+    line2.clear();
+    out2.read_line(&mut line2).unwrap();
+    assert!(
+        line2.contains("Subprocess one durable handoff memory"),
+        "p2 recall missed p1 write: {line2}"
+    );
+
+    drop(in1);
+    drop(in2);
+    assert!(p1.wait().unwrap().success());
+    assert!(p2.wait().unwrap().success());
+    assert!(!home.join("store.lock").exists());
+}

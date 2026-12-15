@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::capture::{enqueue_observation, process_capture_batch, withdraw_batch};
 use crate::config::MnemaConfig;
@@ -40,7 +41,7 @@ use crate::server::{
 use crate::skills::{
     skill_approve, skill_list, skill_propose, skill_revert, skill_search, skill_show, skill_similar,
 };
-use crate::store::MnemaStore;
+use crate::store::{MnemaStore, WriteLockToken};
 use crate::tandem::{default_scan_roots, sync_tandem};
 use crate::types::{
     DocumentRecord, EdgeType, MemoryType, RecallQuery, RecallStrategy, SkillRecord,
@@ -62,8 +63,11 @@ pub struct MnemaMcpServer {
     pub config: MnemaConfig,
     pub access: Access,
     embedder: Arc<dyn Embedder>,
+    op_mu: Mutex<()>,
     state: Mutex<McpState>,
 }
+
+const WRITE_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 impl MnemaMcpServer {
     /// Opens the Mnema store in read-write or strictly read-only mode according to `access`.
@@ -76,6 +80,11 @@ impl MnemaMcpServer {
     }
 
     /// Opens the Mnema MCP server with an explicit `Embedder` (useful for tests).
+    ///
+    /// In `Access::ReadWrite`, the underlying store is opened without a process-lifetime
+    /// `store.lock`; instead, each mutating tool call acquires `store.lock` exclusively
+    /// for the duration of the operation so multiple MCP servers and CLI commands can
+    /// safely share the same `MNEMA_HOME`.
     pub fn open_with_embedder(
         config: MnemaConfig,
         access: Access,
@@ -83,7 +92,7 @@ impl MnemaMcpServer {
     ) -> Result<Self, String> {
         let store = match access {
             Access::ReadOnly => MnemaStore::open_readonly(&config.home_dir)?,
-            Access::ReadWrite => MnemaStore::open(&config.home_dir)?,
+            Access::ReadWrite => MnemaStore::open_unlocked(&config.home_dir)?,
         };
         let mut search = SearchEngine::new(Arc::clone(&embedder), config.hnsw_threshold);
         search.reindex(&store.snapshot);
@@ -91,6 +100,7 @@ impl MnemaMcpServer {
             config,
             access,
             embedder,
+            op_mu: Mutex::new(()),
             state: Mutex::new(McpState {
                 store,
                 search,
@@ -102,6 +112,59 @@ impl MnemaMcpServer {
     /// Convenience helper to process a single JSON-RPC 2.0 request line.
     pub fn dispatch_line(&self, line: &str) -> Option<String> {
         handle_jsonrpc_line(self, self.access, line)
+    }
+
+    fn refresh_from_disk(&self) -> Result<(), String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let McpState { store, search, .. } = &mut *guard;
+        if store.refresh_if_changed()? {
+            search.reindex(&store.snapshot);
+        }
+        Ok(())
+    }
+
+    fn acquire_write_lock_and_sync(&self) -> Result<WriteLockToken, String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let McpState { store, search, .. } = &mut *guard;
+        let (token, reloaded) = store.lock_for_write(WRITE_LOCK_WAIT)?;
+        if reloaded {
+            search.reindex(&store.snapshot);
+        }
+        Ok(token)
+    }
+}
+
+fn tool_may_write(name: &str, args: &JsonValue) -> bool {
+    match name {
+        "mnema_remember"
+        | "mnema_tandem_sync"
+        | "mnema_update"
+        | "mnema_forget"
+        | "mnema_supersede"
+        | "mnema_room_create"
+        | "mnema_room_manage"
+        | "mnema_room_link"
+        | "mnema_room_consolidate"
+        | "mnema_doc_upsert"
+        | "mnema_doc_delete"
+        | "mnema_skill_propose"
+        | "mnema_link"
+        | "mnema_graph_edge"
+        | "mnema_capture"
+        | "mnema_dream" => true,
+        "mnema_tombstone_manage" => matches!(
+            args.get("action").and_then(JsonValue::as_str),
+            Some("add" | "remove")
+        ),
+        "mnema_contradictions" => args
+            .get("undo_edge_id")
+            .and_then(JsonValue::as_str)
+            .is_some(),
+        "mnema_room_summary" => args
+            .get("persist_doc")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
@@ -767,69 +830,22 @@ impl McpHandler for MnemaMcpServer {
     }
 
     fn call_tool(&self, name: &str, args: &JsonValue) -> ToolResult {
-        match name {
-            "mnema_remember" => self.tool_remember(args),
-            "mnema_recall" => self.tool_recall(args, None),
-            "mnema_search" => self.tool_search(args, None),
-            "mnema_tandem_sync" => self.tool_tandem_sync(args),
-            "mnema_list" => self.tool_list(args),
-            "mnema_get" => self.tool_get(args),
-            "mnema_update" => self.tool_update(args),
-            "mnema_forget" => self.tool_forget(args),
-            "mnema_tombstone_manage" => self.tool_tombstone_manage(args),
-            "mnema_supersede" => self.tool_supersede(args),
-            "mnema_contradictions" => self.tool_contradictions(args),
-            "mnema_conflict_candidates" => self.tool_conflict_candidates(args),
-            "mnema_session_audit" => self.tool_session_audit(args),
-            "mnema_provenance" => self.tool_provenance(args),
-            "mnema_timeline" => self.tool_timeline(args),
-            "mnema_room_create" => self.tool_room_create(args),
-            "mnema_room_manage" => self.tool_room_manage(args),
-            "mnema_room_link" => self.tool_room_link(args),
-            "mnema_room_recall" => {
-                let Some(room) = args
-                    .get("room")
-                    .and_then(JsonValue::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                else {
-                    return ToolResult::err(ErrorClass::InvalidParams, "missing required 'room'");
-                };
-                self.tool_recall(args, Some(room.to_string()))
+        let _op_guard = self.op_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _write_lock = if self.access == Access::ReadWrite && tool_may_write(name, args) {
+            match self.acquire_write_lock_and_sync() {
+                Ok(token) => Some(token),
+                Err(e) => return ToolResult::err(ErrorClass::Conflict, e),
             }
-            "mnema_room_memories" => self.tool_room_memories(args),
-            "mnema_room_search" => {
-                let Some(room) = args
-                    .get("room")
-                    .and_then(JsonValue::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                else {
-                    return ToolResult::err(ErrorClass::InvalidParams, "missing required 'room'");
-                };
-                self.tool_search(args, Some(room.to_string()))
+        } else {
+            if let Err(e) = self.refresh_from_disk() {
+                return ToolResult::err(
+                    ErrorClass::Internal,
+                    format!("failed to refresh store: {e}"),
+                );
             }
-            "mnema_room_summary" => self.tool_room_summary(args),
-            "mnema_room_consolidate" => self.tool_room_consolidate(args),
-            "mnema_tags" => self.tool_tags(),
-            "mnema_doc_upsert" => self.tool_doc_upsert(args),
-            "mnema_doc_get" => self.tool_doc_get(args),
-            "mnema_doc_list" => self.tool_doc_list(args),
-            "mnema_doc_search" => self.tool_doc_search(args),
-            "mnema_doc_similar" => self.tool_doc_similar(args),
-            "mnema_doc_delete" => self.tool_doc_delete(args),
-            "mnema_skill_search" => self.tool_skill_search(args),
-            "mnema_skill_list" => self.tool_skill_list(args),
-            "mnema_skill_show" => self.tool_skill_show(args),
-            "mnema_skill_similar" => self.tool_skill_similar(args),
-            "mnema_skill_propose" => self.tool_skill_propose(args),
-            "mnema_link" => self.tool_link(args),
-            "mnema_related" => self.tool_related(args),
-            "mnema_graph_query" => self.tool_graph_query(args),
-            "mnema_graph_edge" => self.tool_graph_edge(args),
-            "mnema_capture" => self.tool_capture(args),
-            "mnema_dream" => self.tool_dream(args),
-            "mnema_stats" => self.tool_stats(),
-            _ => ToolResult::err(ErrorClass::NotFound, format!("unknown tool: {name}")),
-        }
+            None
+        };
+        self.dispatch_tool(name, args)
     }
 
     fn resources(&self) -> Vec<ResourceSpec> {
@@ -865,6 +881,15 @@ impl McpHandler for MnemaMcpServer {
     }
 
     fn read_resource(&self, uri: &str) -> Result<String, (ErrorClass, String)> {
+        let _op_guard = self.op_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if uri != "mnema://guide" {
+            self.refresh_from_disk().map_err(|e| {
+                (
+                    ErrorClass::Internal,
+                    format!("failed to refresh store: {e}"),
+                )
+            })?;
+        }
         match uri {
             "mnema://stats" => Ok(self.build_stats_json().to_json_pretty()),
             "mnema://rooms" => {
@@ -951,6 +976,72 @@ impl McpHandler for MnemaMcpServer {
 }
 
 impl MnemaMcpServer {
+    fn dispatch_tool(&self, name: &str, args: &JsonValue) -> ToolResult {
+        match name {
+            "mnema_remember" => self.tool_remember(args),
+            "mnema_recall" => self.tool_recall(args, None),
+            "mnema_search" => self.tool_search(args, None),
+            "mnema_tandem_sync" => self.tool_tandem_sync(args),
+            "mnema_list" => self.tool_list(args),
+            "mnema_get" => self.tool_get(args),
+            "mnema_update" => self.tool_update(args),
+            "mnema_forget" => self.tool_forget(args),
+            "mnema_tombstone_manage" => self.tool_tombstone_manage(args),
+            "mnema_supersede" => self.tool_supersede(args),
+            "mnema_contradictions" => self.tool_contradictions(args),
+            "mnema_conflict_candidates" => self.tool_conflict_candidates(args),
+            "mnema_session_audit" => self.tool_session_audit(args),
+            "mnema_provenance" => self.tool_provenance(args),
+            "mnema_timeline" => self.tool_timeline(args),
+            "mnema_room_create" => self.tool_room_create(args),
+            "mnema_room_manage" => self.tool_room_manage(args),
+            "mnema_room_link" => self.tool_room_link(args),
+            "mnema_room_recall" => {
+                let Some(room) = args
+                    .get("room")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing required 'room'");
+                };
+                self.tool_recall(args, Some(room.to_string()))
+            }
+            "mnema_room_memories" => self.tool_room_memories(args),
+            "mnema_room_search" => {
+                let Some(room) = args
+                    .get("room")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing required 'room'");
+                };
+                self.tool_search(args, Some(room.to_string()))
+            }
+            "mnema_room_summary" => self.tool_room_summary(args),
+            "mnema_room_consolidate" => self.tool_room_consolidate(args),
+            "mnema_tags" => self.tool_tags(),
+            "mnema_doc_upsert" => self.tool_doc_upsert(args),
+            "mnema_doc_get" => self.tool_doc_get(args),
+            "mnema_doc_list" => self.tool_doc_list(args),
+            "mnema_doc_search" => self.tool_doc_search(args),
+            "mnema_doc_similar" => self.tool_doc_similar(args),
+            "mnema_doc_delete" => self.tool_doc_delete(args),
+            "mnema_skill_search" => self.tool_skill_search(args),
+            "mnema_skill_list" => self.tool_skill_list(args),
+            "mnema_skill_show" => self.tool_skill_show(args),
+            "mnema_skill_similar" => self.tool_skill_similar(args),
+            "mnema_skill_propose" => self.tool_skill_propose(args),
+            "mnema_link" => self.tool_link(args),
+            "mnema_related" => self.tool_related(args),
+            "mnema_graph_query" => self.tool_graph_query(args),
+            "mnema_graph_edge" => self.tool_graph_edge(args),
+            "mnema_capture" => self.tool_capture(args),
+            "mnema_dream" => self.tool_dream(args),
+            "mnema_stats" => self.tool_stats(),
+            _ => ToolResult::err(ErrorClass::NotFound, format!("unknown tool: {name}")),
+        }
+    }
+
     fn tool_remember(&self, args: &JsonValue) -> ToolResult {
         let req = match parse_remember_request(args) {
             Ok(r) => r,
@@ -2316,8 +2407,14 @@ pub fn run_mcp_binary(args: &[String]) -> i32 {
                 access = Access::ReadOnly;
                 i += 1;
             }
+            "-V" | "--version" => {
+                println!("mnema-mcp {}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
             "-h" | "--help" => {
-                println!("Usage: mnema-mcp [--home <dir>] [--project-config <toml>] [--read-only]");
+                println!(
+                    "Usage: mnema-mcp [--home <dir>] [--project-config <toml>] [--read-only] [--version]"
+                );
                 return 0;
             }
             other => {
