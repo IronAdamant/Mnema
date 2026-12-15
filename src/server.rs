@@ -958,6 +958,24 @@ pub fn run_serve_binary(args: &[String]) -> i32 {
     0
 }
 
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+        let combined = format!("{}{}", drive.trim(), path.trim());
+        if !combined.is_empty() {
+            return Some(PathBuf::from(combined));
+        }
+    }
+    None
+}
+
 pub(crate) fn resolve_default_home(override_home: Option<&Path>) -> PathBuf {
     if let Some(p) = override_home {
         return p.to_path_buf();
@@ -968,8 +986,8 @@ pub(crate) fn resolve_default_home(override_home: Option<&Path>) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".mnema");
+    if let Some(home) = user_home_dir() {
+        return home.join(".mnema");
     }
     PathBuf::from(".mnema")
 }

@@ -1826,7 +1826,7 @@ fn cmd_doctor(
     _args: &[String],
 ) -> Result<String, (i32, String)> {
     let mut issues: Vec<String> = Vec::new();
-    let cfg_res = MnemaConfig::load_home_with_project(home, project_cfg);
+    let cfg_res = MnemaConfig::load_home_readonly(home, project_cfg);
     let (cfg_ok, backup_max_age_days) = match &cfg_res {
         Ok((cfg, _)) => (true, cfg.admin_policy.backup_max_age_days),
         Err(e) => {
@@ -1932,7 +1932,8 @@ fn cmd_ready(
     project_cfg: Option<&Path>,
     _args: &[String],
 ) -> Result<String, (i32, String)> {
-    let cfg = load_cfg(home, project_cfg)?;
+    let (cfg, _) = MnemaConfig::load_home_readonly(home, project_cfg)
+        .map_err(|e| (1, format!("config error: {e}")))?;
     let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
     let emb = build_embedder_readonly(&cfg);
     let age = store.backup_age_days(now_ms());
@@ -1940,9 +1941,28 @@ fn cmd_ready(
         .into_iter()
         .map(|e| e.to_json())
         .collect();
+    let initialized = home.join("mnema.toml").exists();
+    let state = if initialized { "ready" } else { "missing" };
+    let mem_count = store.snapshot.memories.len();
+    let summary = if initialized {
+        format!(
+            "{mem_count} memories in {} (embedder={}, strategy={})",
+            home.display(),
+            emb.identity(),
+            cfg.default_strategy.as_str()
+        )
+    } else {
+        format!(
+            "no store yet at {}; first write or `mnema init` creates it",
+            home.display()
+        )
+    };
 
     let val = JsonValue::object(vec![
         ("ready", JsonValue::Bool(true)),
+        ("state", JsonValue::Str(state.to_string())),
+        ("summary", JsonValue::Str(summary)),
+        ("fix", JsonValue::Null),
         (
             "version",
             JsonValue::Str(env!("CARGO_PKG_VERSION").to_string()),
@@ -1966,7 +1986,7 @@ fn cmd_ready(
         ),
         ("tool_ledger", JsonValue::Array(tool_ledger)),
     ]);
-    Ok(format!("{}\n", val.to_json_pretty()))
+    Ok(format!("{}\n", val.to_json_string()))
 }
 
 fn cmd_view(home: &Path, args: &[String]) -> Result<String, (i32, String)> {

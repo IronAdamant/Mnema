@@ -34,10 +34,16 @@ const COMPACT_WAL_BYTES: u64 = 4 * 1024 * 1024;
 struct LockGuard {
     path: PathBuf,
     owner_token: String,
+    #[cfg(windows)]
+    _file: Option<File>,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let _ = self._file.take();
+        }
         if let Ok(cur) = fs::read_to_string(&self.path) {
             if cur == self.owner_token {
                 let _ = fs::remove_file(&self.path);
@@ -508,53 +514,105 @@ fn acquire_lock(home_dir: &Path) -> Result<LockGuard, String> {
     let owner_token = format!("{pid}\n{}\n{}\n", now_ms(), random_hex(16));
 
     // Fast path: atomic exclusive creation.
-    if try_create_new_lock(&lock_path, &owner_token)? {
+    if let Some(_held) = try_create_new_lock(&lock_path, &owner_token)? {
         return Ok(LockGuard {
             path: lock_path,
             owner_token,
+            #[cfg(windows)]
+            _file: Some(_held),
         });
     }
 
     // Contention / stale-lock path.
     let existing = fs::read_to_string(&lock_path).unwrap_or_default();
-    if let Some(existing_pid) = parse_lock_pid(&existing) {
-        if existing_pid == pid {
-            return Err(format!(
-                "store '{}' is already locked by current process (PID {pid})",
-                home_dir.display()
-            ));
+    let existing_pid = parse_lock_pid(&existing);
+    if existing_pid == Some(pid) {
+        return Err(format!(
+            "store '{}' is already locked by current process (PID {pid})",
+            home_dir.display()
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // On Windows, live lock holders keep `store.lock` open with FILE_SHARE_READ (1),
+        // so write-opening succeeds if and only if no live process holds the lock.
+        let mut opts = OpenOptions::new();
+        opts.write(true).share_mode(1);
+        match opts.open(&lock_path) {
+            Ok(mut f) => {
+                f.set_len(0)
+                    .and_then(|()| f.write_all(owner_token.as_bytes()))
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| format!("failed stale-lock handoff: {e}"))?;
+                Ok(LockGuard {
+                    path: lock_path,
+                    owner_token,
+                    _file: Some(f),
+                })
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(32 | 33)) =>
+            {
+                let holder = existing_pid
+                    .map(|p| format!("PID {p}"))
+                    .unwrap_or_else(|| "another process".to_string());
+                Err(format!(
+                    "store '{}' is locked by active {holder}",
+                    home_dir.display()
+                ))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(held) = try_create_new_lock(&lock_path, &owner_token)? {
+                    return Ok(LockGuard {
+                        path: lock_path,
+                        owner_token,
+                        _file: Some(held),
+                    });
+                }
+                Err("concurrent lock handoff lost to another process".to_string())
+            }
+            Err(e) => Err(format!("failed to inspect store.lock: {e}")),
         }
-        if is_pid_alive(existing_pid) {
-            return Err(format!(
-                "store '{}' is locked by active PID {existing_pid}",
-                home_dir.display()
-            ));
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(other_pid) = existing_pid {
+            if is_pid_alive(other_pid) {
+                return Err(format!(
+                    "store '{}' is locked by active PID {other_pid}",
+                    home_dir.display()
+                ));
+            }
         }
-    }
 
-    // Stale lock detected: perform zero-window atomic rename handoff so `store.lock`
-    // never disappears between unlink and recreate.
-    let tmp_lock = home_dir.join(format!("store.lock.{}.tmp", random_hex(8)));
-    write_new_file_0600(&tmp_lock, owner_token.as_bytes())?;
-    if let Err(e) = fs::rename(&tmp_lock, &lock_path) {
-        let _ = fs::remove_file(&tmp_lock);
-        return Err(format!("failed atomic stale-lock handoff: {e}"));
-    }
+        // Stale lock detected: perform zero-window atomic rename handoff so `store.lock`
+        // never disappears between unlink and recreate.
+        let tmp_lock = home_dir.join(format!("store.lock.{}.tmp", random_hex(8)));
+        write_new_file_0600(&tmp_lock, owner_token.as_bytes())?;
+        if let Err(e) = fs::rename(&tmp_lock, &lock_path) {
+            let _ = fs::remove_file(&tmp_lock);
+            return Err(format!("failed atomic stale-lock handoff: {e}"));
+        }
 
-    // Verify we won any simultaneous rename race.
-    let after = fs::read_to_string(&lock_path)
-        .map_err(|e| format!("failed to verify lock ownership: {e}"))?;
-    if after != owner_token {
-        return Err("concurrent lock handoff lost to another process".to_string());
-    }
+        // Verify we won any simultaneous rename race.
+        let after = fs::read_to_string(&lock_path)
+            .map_err(|e| format!("failed to verify lock ownership: {e}"))?;
+        if after != owner_token {
+            return Err("concurrent lock handoff lost to another process".to_string());
+        }
 
-    Ok(LockGuard {
-        path: lock_path,
-        owner_token,
-    })
+        Ok(LockGuard {
+            path: lock_path,
+            owner_token,
+        })
+    }
 }
 
-fn try_create_new_lock(lock_path: &Path, content: &str) -> Result<bool, String> {
+fn try_create_new_lock(lock_path: &Path, content: &str) -> Result<Option<File>, String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -562,15 +620,21 @@ fn try_create_new_lock(lock_path: &Path, content: &str) -> Result<bool, String> 
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow readers (`fs::read_to_string`) while blocking concurrent writers/renamers.
+        opts.share_mode(1);
+    }
     match opts.open(lock_path) {
         Ok(mut f) => {
             f.write_all(content.as_bytes())
                 .map_err(|e| format!("failed to write store.lock: {e}"))?;
             f.sync_all()
                 .map_err(|e| format!("failed to sync store.lock: {e}"))?;
-            Ok(true)
+            Ok(Some(f))
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
         Err(e) => Err(format!("failed to create store.lock: {e}")),
     }
 }
@@ -579,6 +643,7 @@ fn parse_lock_pid(content: &str) -> Option<u32> {
     content.lines().next()?.trim().parse::<u32>().ok()
 }
 
+#[cfg(not(windows))]
 fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;

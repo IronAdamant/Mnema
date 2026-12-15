@@ -78,8 +78,8 @@ pub fn default_scan_roots_with_repo(active_repo: Option<&Path>) -> Vec<PathBuf> 
         }
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let mh_projects = PathBuf::from(home).join(".mem-harness").join("projects");
+    if let Some(home) = crate::server::user_home_dir() {
+        let mh_projects = home.join(".mem-harness").join("projects");
         if let Ok(rd) = fs::read_dir(&mh_projects) {
             let mut entries: Vec<PathBuf> = rd
                 .filter_map(|e| e.ok())

@@ -356,6 +356,32 @@ impl MnemaConfig {
         Ok(cfg)
     }
 
+    /// Load `mnema.toml` from `home_dir` strictly read-only (never creating directories or
+    /// writing `mnema.toml`), applying an optional sanitized project-local TOML overlay.
+    pub fn load_home_readonly(
+        home_dir: &Path,
+        project_toml_path: Option<&Path>,
+    ) -> Result<(Self, Vec<String>), ConfigError> {
+        let global_path = home_dir.join("mnema.toml");
+        let global_raw = if global_path.exists() {
+            fs::read_to_string(&global_path).map_err(|e| {
+                ConfigError::new(format!("failed to read '{}': {e}", global_path.display()))
+            })?
+        } else {
+            Self::default_toml_string()
+        };
+        let project_raw = match project_toml_path {
+            Some(p) if p.exists() => Some(fs::read_to_string(p).map_err(|e| {
+                ConfigError::new(format!(
+                    "failed to read project config '{}': {e}",
+                    p.display()
+                ))
+            })?),
+            _ => None,
+        };
+        Self::load_strict(&global_raw, project_raw.as_deref(), home_dir.to_path_buf())
+    }
+
     /// Load `mnema.toml` from `home_dir` (initializing if absent) and apply an optional
     /// project-local TOML file with untrusted keys stripped.
     pub fn load_home_with_project(
