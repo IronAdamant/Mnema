@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::MnemaConfig;
-use crate::dream::run_dream;
+use crate::dream::run_dream_with_min_age;
 use crate::embedder::{build_embedder, Embedder};
 use crate::graph::{link_atlas, link_doc, link_memories, related_walk};
 use crate::memory::{list_memories, remember, MemoryError, SessionState};
@@ -806,28 +806,45 @@ impl DaemonState {
             }
         };
 
-        let dry_run = body
-            .get("dry_run")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true);
-        let max_slices = body
-            .get("max_slices")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(7) as usize;
-        let resume_run_id = body.get("resume_run_id").and_then(JsonValue::as_str);
+        if let Err(e) = crate::mcp_validate::reject_unknown_params(
+            &body,
+            "POST /dream",
+            &["dry_run", "max_slices", "min_age_days", "resume_run_id"],
+        ) {
+            return HttpResponse::error_json(400, "invalid_params", &e);
+        }
+        let dry_run = match crate::mcp_validate::opt_bool(&body, "dry_run") {
+            Ok(v) => v.unwrap_or(true),
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let max_slices = match crate::mcp_validate::opt_usize_range(&body, "max_slices", 1, 7) {
+            Ok(v) => v.unwrap_or(7),
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let min_age_days =
+            match crate::mcp_validate::opt_usize_range(&body, "min_age_days", 0, 36_500) {
+                Ok(Some(v)) => v as u64,
+                Ok(None) => self.config.admin_policy.prune_min_age_days,
+                Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+            };
+        let resume_run_id = match crate::mcp_validate::opt_str(&body, "resume_run_id") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
 
         // Enforce admin policy on non-dry-run dream cycles unless explicitly authorized.
         let enforce_admin_policy = auth != AuthLevel::Admin;
 
         let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         let LockedEngine { store, search, .. } = &mut *eng;
-        match run_dream(
+        match run_dream_with_min_age(
             store,
             &self.config,
             dry_run,
             max_slices,
             resume_run_id,
             enforce_admin_policy,
+            min_age_days,
         ) {
             Ok(run) => {
                 if !dry_run {
@@ -836,6 +853,7 @@ impl DaemonState {
                 let payload = JsonValue::object(vec![
                     ("run_id", JsonValue::Str(run.run_id)),
                     ("dry_run", JsonValue::Bool(run.dry_run)),
+                    ("min_age_days", JsonValue::Int(min_age_days as i64)),
                     (
                         "current_phase",
                         JsonValue::Int(i64::from(run.current_phase)),
@@ -851,6 +869,10 @@ impl DaemonState {
                             Some(v) => JsonValue::Int(v),
                             None => JsonValue::Null,
                         },
+                    ),
+                    (
+                        "pruned_ids",
+                        JsonValue::Array(run.pruned_ids.into_iter().map(JsonValue::Str).collect()),
                     ),
                     (
                         "notes",
@@ -1152,25 +1174,6 @@ fn memory_error_response(err: &MemoryError) -> HttpResponse {
         MemoryError::Storage(_) => "storage_error",
     };
     HttpResponse::error_json(err.http_status(), code, &err.to_string())
-}
-
-pub(crate) fn parse_string_list(val: Option<&JsonValue>) -> Vec<String> {
-    match val {
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .filter_map(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        Some(JsonValue::Str(s)) => s
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(test)]

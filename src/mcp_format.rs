@@ -16,20 +16,15 @@ pub fn opt_timestamp_ms(
     primary: &str,
     alias: Option<&str>,
 ) -> Result<Option<i64>, String> {
-    let (key, val) = if let Some(v) = args.get(primary) {
-        (primary, v)
-    } else if let Some(a) = alias {
-        match args.get(a) {
-            Some(v) => (a, v),
-            None => return Ok(None),
-        }
-    } else {
-        return Ok(None);
+    let primary_val = match args.get(primary) {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(parse_timestamp_json(v, primary)?),
     };
-    if matches!(val, JsonValue::Null) {
-        return Ok(None);
-    }
-    parse_timestamp_json(val, key).map(Some)
+    let alias_val = match alias.and_then(|a| args.get(a).map(|v| (a, v))) {
+        None | Some((_, JsonValue::Null)) => None,
+        Some((a, v)) => Some(parse_timestamp_json(v, a)?),
+    };
+    Ok(primary_val.or(alias_val))
 }
 
 /// Parse a JSON value as a timestamp in epoch milliseconds.
@@ -63,6 +58,9 @@ pub fn parse_timestamp_str(raw: &str, param: &str) -> Result<i64, String> {
 }
 
 fn parse_iso8601_to_ms(s: &str) -> Option<i64> {
+    if !s.is_ascii() {
+        return None;
+    }
     let bytes = s.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;

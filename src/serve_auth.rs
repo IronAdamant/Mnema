@@ -217,9 +217,20 @@ pub fn check_csrf_and_host(req: &HttpRequest, loopback_only: bool) -> Option<Htt
         ));
     }
 
-    if let Some(fetch_site) = req.header("sec-fetch-site") {
-        let s = fetch_site.trim();
-        if s.eq_ignore_ascii_case("cross-site") {
+    let mut fetch_sites = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-site"))
+        .map(|(_, v)| v.trim());
+    if let Some(first_site) = fetch_sites.next() {
+        if fetch_sites.next().is_some() {
+            return Some(HttpResponse::error_json(
+                403,
+                "forbidden_origin",
+                "duplicate Sec-Fetch-Site header rejected",
+            ));
+        }
+        if first_site.eq_ignore_ascii_case("cross-site") {
             return Some(HttpResponse::error_json(
                 403,
                 "forbidden_origin",
@@ -228,8 +239,20 @@ pub fn check_csrf_and_host(req: &HttpRequest, loopback_only: bool) -> Option<Htt
         }
     }
 
-    if let Some(origin) = req.header("origin") {
-        if !origin_matches_host(origin.trim(), host) {
+    let mut origins = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.trim());
+    if let Some(first_origin) = origins.next() {
+        if origins.next().is_some() {
+            return Some(HttpResponse::error_json(
+                403,
+                "forbidden_origin",
+                "duplicate Origin header rejected",
+            ));
+        }
+        if !origin_matches_host(first_origin, host) {
             return Some(HttpResponse::error_json(
                 403,
                 "forbidden_origin",
@@ -263,9 +286,21 @@ pub fn origin_matches_host(origin: &str, host: &str) -> bool {
 /// Require `Content-Type: application/json` (with optional parameters like `; charset=utf-8`)
 /// for mutating HTTP requests so browser simple requests (`text/plain`, form posts) are refused.
 pub fn check_json_content_type(req: &HttpRequest) -> Option<HttpResponse> {
-    let ct = match req.header("content-type") {
-        Some(v) => v,
-        None => {
+    let mut cts = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str());
+    let ct = match (cts.next(), cts.next()) {
+        (Some(v), None) => v,
+        (Some(_), Some(_)) => {
+            return Some(HttpResponse::error_json(
+                415,
+                "unsupported_media_type",
+                "duplicate Content-Type header rejected",
+            ));
+        }
+        _ => {
             return Some(HttpResponse::error_json(
                 415,
                 "unsupported_media_type",

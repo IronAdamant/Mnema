@@ -6,7 +6,7 @@ Single-file reference for AI coding agents working in or integrating with `Mnema
 
 Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-dependency memory engine with keyword and fuzzy-word recall (built-in hashed bag-of-words default), quantised/HNSW vector search, gated fuzzy rescue, hierarchical documents, personal skill lifecycle, and live read-only Mem-Harness tandem recall (zero sync step required).
 
-- **Single-owner boundary:** Mnema owns `~/.mnema` (`MNEMA_HOME`), bitemporal memory records, rooms, permanent NFKC rejected-value tombstones, `memory_edges` / `memory_doc_edges` / `memory_graph_edges` (`atlas:<repo>::<node_id>`), hierarchical docs, isolated personal `SKILL.md` versions, P4 quarantined capture queue, 7-phase Dream Cycle, and read-only federated indexing (`federated_refs`).
+- **Single-owner boundary:** Mnema owns `~/.mnema` (`MNEMA_HOME`), bitemporal memory records, rooms, permanent NFKC rejected-value tombstones, `memory_edges` / `memory_doc_edges` / `memory_graph_edges` (`atlas:<repo>::<node_id>`), hierarchical docs, isolated personal `SKILL.md` versions, quarantined capture queue, 7-phase Dream Cycle, and read-only federated indexing (`federated_refs`).
 - **What Mnema MUST NOT duplicate or mutate:**
   - Never writes a single byte into foreign stores (`.swarmnotes` / `relatum`, `.libellus` / `libellus`, `.wikifier` / `wikifier`, `.trammel` / `trammel`, `.adsertio` / `adsertio`, `.atlas` / `atlas`).
   - Never duplicates single-repo AST/callers/callees (`stele`, `wikifier`, `chisel`), task/ticket/plan state (`libellus`, `trammel`, `hub`), verification/adjudication (`probatio`, `adsertio`), content stamps/signatures (`sigillum`), prompt-guard/monitoring (`vigil`), or repository knowledge graphs (`atlas`).
@@ -35,13 +35,13 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 - `src/recall_live.rs` - On-demand, time-bounded, strictly read-only live reader for sibling Mem-Harness stores (`.swarmnotes`, `.libellus`, `.wikifier`, `.trammel`, `.adsertio`, `.atlas`, plus `SWARMNOTES_DIR`/`LIBELLUS_DIR`/`ADSERTIO_DIR`/`TRAMMEL_DB_PATH`).
 
 ### Domain & Operations (`src/`)
-- `src/memory.rs` - `remember` (privacy DFA, permanent NFKC tombstone `409 rejected_value`, global-only `[write_policy]`, verbatim `WriteSafety::VERBATIM` preserving duplicates & literal `^<uuid>` prose, P1 atomic links), `get_memory`, `list_memories`, `update_memory`, `forget_memory`, `forget_bulk` (MCP admin gate), `tombstone_{list,add,remove}`, `supersede_memory`, `promote_memory`, `list_contradictions`, `undo_contradiction`, P3 read-only `conflict_candidates`, `session_audit`, `provenance_report`, `timeline_query`.
+- `src/memory.rs` - `remember` (privacy DFA, permanent NFKC tombstone `409 rejected_value`, global-only `[write_policy]`, verbatim `WriteSafety::VERBATIM` preserving duplicates & literal `^<uuid>` prose, atomic links), `get_memory`, `list_memories`, `update_memory`, `forget_memory`, `forget_bulk` (MCP admin gate), `tombstone_{list,add,remove}`, `supersede_memory`, `promote_memory`, `list_contradictions`, `undo_contradiction`, read-only `conflict_candidates`, `session_audit`, `provenance_report`, `timeline_query`.
 - `src/graph.rs` - Strictly separated `memory_edges`, `memory_doc_edges`, `memory_graph_edges` (`atlas:<repo>::<node_id>`), prefix-resolving `link_memories`, `link_doc`, `link_atlas`, BFS `related_walk`, `query_graph`.
 - `src/rooms.rs` - `category:title` validation, alias resolution, `create_room`, `manage_room`, `link_memory_to_room`, `room_memories`, LycheeMemory V2 `room_segments` (cosine `< 0.45` split), LLM-free `room_summary`, provenance-guarded `consolidate_room` (`TrustTier` non-amplification + hedge preservation), `list_tags`.
 - `src/dream.rs` - Resumable sliced 7-phase Dream Cycle (`run_dream`) with MCP apply gate (`allow_mcp_dream_apply`), 4-decimal importance rounding, asymmetric feedback (`+0.05` / `-0.10`), permanent tombstone/timeline/ledger survival across Phase 6 pruning.
 - `src/docs.rs` - Depth-10 materialised path, unique slug, fence-aware heading chunker, on-the-fly L2 mean-chunk `doc_similar`, Union-Find `doc_duplicates`, Obsidian YAML export, skill-isolated `doc_{upsert,get,list,search,delete}`.
-- `src/skills.rs` - `SKILL.md` frontmatter parser & linter, deterministic SHA-256 `package_hash`, isolated `content_type = "skill"` mirroring, `skill_{list,show,search,similar}`, P2 `skill_propose`, admin-gated `skill_approve` / `skill_revert` (single `is_current` invariant).
-- `src/capture.rs` - P4 quarantined capture queue: `<50ms` `enqueue_observation` (2000-char tool cap, privacy redaction, SHA-256 dedup), lock-free 15-min crash lease `process_capture_batch` into `capture:inbox` (`Agent` / `Observed` / `"unreviewed"` tag / tombstone respect), idempotent `withdraw_batch`.
+- `src/skills.rs` - `SKILL.md` frontmatter parser & linter, deterministic SHA-256 `package_hash`, isolated `content_type = "skill"` mirroring, `skill_{list,show,search,similar}`, `skill_propose`, admin-gated `skill_approve` / `skill_revert` (single `is_current` invariant).
+- `src/capture.rs` - Quarantined capture queue: `<50ms` `enqueue_observation` (2000-char tool cap, privacy redaction, SHA-256 dedup), lock-free 15-min crash lease `process_capture_batch` into `capture:inbox` (`Agent` / `Observed` / `"unreviewed"` tag / tombstone respect), idempotent `withdraw_batch`.
 - `src/tandem.rs` - Strictly read-only federated Mem-Harness indexer (`sync_tandem`, `default_scan_roots`) scanning `relatum`, `libellus`, `wikifier` (including root `journal/**/*.md`, `file_health.md`, `library.md`, `pending_updates.md` when `.wikifier/` exists), `trammel`, `adsertio`, and `atlas` with incremental SHA-256 diffing, privacy redaction, and deleted-entry eviction.
 
 ### Surfaces & Tests (`src/`, `tests/`)
@@ -59,11 +59,11 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 2. **No unsafe code:** `#![forbid(unsafe_code)]` on `src/lib.rs`, `src/main.rs`, `src/bin/mnema_mcp.rs`, `src/bin/mnema_serve.rs`.
 3. **Rust 1.83 MSRV:** Pinned via `rust-toolchain.toml` (`1.83.0`) and `Cargo.toml` (`rust-version = "1.83"`).
 4. **Verbatim Velum core:** Never edit `src/velum/*.rs` directly. Stamp must match `VELUM_EXPECTED_STAMP = "4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae"` (`tests/velum_copy.rs`).
-5. **Fail-closed config & verbatim write safety (Patches 1-8):**
+5. **Fail-closed config & verbatim write safety:**
    - `mnema.toml` missing any required `[write]`, `[import]`, or `[recall_boost]` key MUST fail closed (`ConfigError`).
    - Project config MUST pass through `velum::toml::strip_untrusted_project_keys`.
    - Under `WriteSafety::VERBATIM`, duplicate content and literal `^<uuid>` prose MUST NOT silently drop or auto-link.
-   - Patch-6 salience/recency boosts MUST stay anchored on continuous relevance ratios so high-salience decoys never drown high-relevance hits.
+   - Scale-normalised salience/recency boosts MUST stay anchored on continuous relevance ratios so high-salience decoys never drown high-relevance hits.
 6. **Fail-closed admin & MCP safety:**
    - `mnema_dream(dry_run=false)`, bulk `mnema_forget(ids=...)`, and `mnema_skill_propose(action="approve"|"revert")` fail closed over MCP unless explicitly enabled in `[admin_policy]`.
    - `Access::ReadOnly` hides mutating tools and denies calls with `ErrorClass::PolicyDenied`.

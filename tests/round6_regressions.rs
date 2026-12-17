@@ -518,7 +518,27 @@ fn r6_item8_9_10_honest_descriptions_floor_strict_validation_and_lean_output() {
     );
     assert!(rec_huge_body.contains("truncated"));
 
-    // Verify trailing-period tombstone blocks resurrection via API too.
-    let _ = MemoryError::RejectedValue("ok".into());
-    let _ = Duration::from_millis(1);
+    // Verify trailing-period tombstone blocks resurrection end-to-end over MCP.
+    let tomb_add = mcp
+        .dispatch_line(
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"mnema_tombstone_manage","arguments":{"action":"add","value":"do not use md5","reason":"weak hash"}}}"#,
+        )
+        .unwrap();
+    assert!(
+        !tomb_add.contains("\"isError\":true"),
+        "tombstone add must succeed: {tomb_add}"
+    );
+    let blocked_period = mcp
+        .dispatch_line(
+            r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"do not use md5."}}}"#,
+        )
+        .unwrap();
+    assert!(
+        blocked_period.contains("\"isError\":true") && blocked_period.contains("rejected"),
+        "trailing full stop must be blocked by tombstone: {blocked_period}"
+    );
+    let _ = (
+        MemoryError::RejectedValue("ok".into()),
+        Duration::from_millis(1),
+    );
 }

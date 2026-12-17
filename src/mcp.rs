@@ -41,7 +41,7 @@ use crate::rooms::{
     room_segments, room_summary, RoomAction,
 };
 use crate::search::SearchEngine;
-use crate::server::{parse_string_list, resolve_default_home};
+use crate::server::resolve_default_home;
 use crate::skills::{
     skill_approve, skill_list, skill_propose, skill_revert, skill_search, skill_show, skill_similar,
 };
@@ -222,7 +222,7 @@ impl McpHandler for MnemaMcpServer {
         // --- Core & Tandem Memory (15) ---
         specs.push(ToolSpec {
             name: "mnema_remember".to_string(),
-            description: "Store a new bitemporal memory with optional atomic P1 links, room, tags, provenance, and validity window.".to_string(),
+            description: "Store a new bitemporal memory with optional atomic links, room, tags, provenance, and validity window.".to_string(),
             input_schema: schema_obj(
                 vec![
                     ("content", prop_str("Memory text content to store.")),
@@ -242,7 +242,7 @@ impl McpHandler for MnemaMcpServer {
                     ("external_ref", prop_str("Optional external reference.")),
                     ("links", JsonValue::object(vec![
                         ("type", JsonValue::Str("array".to_string())),
-                        ("description", JsonValue::Str("Atomic P1 links created in the same transaction.".to_string())),
+                        ("description", JsonValue::Str("Atomic links created in the same transaction.".to_string())),
                         ("items", schema_obj(vec![
                             ("target", prop_str("Target memory ID or unique prefix.")),
                             ("edge_type", prop_enum("Edge type.", &["supersedes", "refines", "supports", "contradicts", "related_to", "referenced_by", "derived_from"])),
@@ -414,7 +414,7 @@ impl McpHandler for MnemaMcpServer {
 
         specs.push(ToolSpec {
             name: "mnema_conflict_candidates".to_string(),
-            description: "P3 strictly read-only same-room cosine scan returning candidate conflicting live memory pairs with zero store mutation.".to_string(),
+            description: "Strictly read-only same-room cosine scan returning candidate conflicting live memory pairs with zero store mutation.".to_string(),
             input_schema: schema_obj(
                 vec![
                     ("room", prop_str("Optional room filter.")),
@@ -524,7 +524,7 @@ impl McpHandler for MnemaMcpServer {
         specs.push(ToolSpec {
             name: "mnema_room_recall".to_string(),
             description: format!(
-                "Room-scoped semantic/hybrid/fusion/BM25/fuzzy recall (default strategy: {default_strat})."
+                "Room-scoped keyword and fuzzy-word recall (alias for mnema_recall with room; default strategy: {default_strat})."
             ),
             input_schema: recall_input_schema(default_strat, true),
             annotations: ann_read("Recall Room Memories"),
@@ -648,7 +648,7 @@ impl McpHandler for MnemaMcpServer {
 
         specs.push(ToolSpec {
             name: "mnema_doc_search".to_string(),
-            description: "Semantic + lexical search across hierarchical documents.".to_string(),
+            description: "Keyword and vector search across hierarchical documents.".to_string(),
             input_schema: schema_obj(
                 vec![
                     ("query", prop_str("Search query.")),
@@ -737,7 +737,7 @@ impl McpHandler for MnemaMcpServer {
 
         specs.push(ToolSpec {
             name: "mnema_skill_propose".to_string(),
-            description: "P2 skill lifecycle tool: propose a new linted SKILL.md draft (default), or admin-gated approve/revert (requires admin_policy.allow_mcp_skill_approve).".to_string(),
+            description: "Skill lifecycle tool: propose a new linted SKILL.md draft (default), or admin-gated approve/revert (requires admin_policy.allow_mcp_skill_approve).".to_string(),
             input_schema: schema_obj(
                 vec![
                     ("action", prop_enum("Action (default propose).", &["propose", "approve", "revert"])),
@@ -826,7 +826,7 @@ impl McpHandler for MnemaMcpServer {
 
         specs.push(ToolSpec {
             name: "mnema_capture".to_string(),
-            description: "P4 quarantined raw capture queue: enqueue observations, process batches into capture:inbox with mandatory 'unreviewed' tag, or idempotently withdraw a batch.".to_string(),
+            description: "Quarantined raw capture queue: enqueue observations, process batches into capture:inbox with mandatory 'unreviewed' tag, or idempotently withdraw a batch.".to_string(),
             input_schema: schema_obj(
                 vec![
                     ("action", prop_enum("Capture action.", &["enqueue", "process", "withdraw"])),
@@ -1063,7 +1063,7 @@ impl MnemaMcpServer {
             }
             "mnema_room_summary" => self.tool_room_summary(args),
             "mnema_room_consolidate" => self.tool_room_consolidate(args),
-            "mnema_tags" => self.tool_tags(),
+            "mnema_tags" => self.tool_tags(args),
             "mnema_doc_upsert" => self.tool_doc_upsert(args),
             "mnema_doc_get" => self.tool_doc_get(args),
             "mnema_doc_list" => self.tool_doc_list(args),
@@ -1081,7 +1081,7 @@ impl MnemaMcpServer {
             "mnema_graph_edge" => self.tool_graph_edge(args),
             "mnema_capture" => self.tool_capture(args),
             "mnema_dream" => self.tool_dream(args),
-            "mnema_stats" => self.tool_stats(),
+            "mnema_stats" => self.tool_stats(args),
             _ => ToolResult::err(ErrorClass::NotFound, format!("unknown tool: {name}")),
         }
     }
@@ -1593,8 +1593,32 @@ impl MnemaMcpServer {
     }
 
     fn tool_tombstone_manage(&self, args: &JsonValue) -> ToolResult {
-        let Some(action) = args.get("action").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'action'");
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_tombstone_manage",
+            &["action", "value", "hash", "reason", "actor"],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let action = match req_nonempty_str(args, "action") {
+            Ok(a) => a,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let value = match opt_str(args, "value") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let hash = match opt_str(args, "hash") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let reason = match opt_str(args, "reason") {
+            Ok(v) => v.unwrap_or("rejected via mcp"),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let actor = match opt_str(args, "actor") {
+            Ok(v) => v.unwrap_or("mcp"),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match action {
@@ -1620,17 +1644,9 @@ impl MnemaMcpServer {
                 )
             }
             "add" => {
-                let Some(val) = args.get("value").and_then(JsonValue::as_str) else {
+                let Some(val) = value.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'value'");
                 };
-                let reason = args
-                    .get("reason")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("rejected via mcp");
-                let actor = args
-                    .get("actor")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("mcp");
                 match tombstone_add(&mut guard.store, val, reason, actor) {
                     Ok(t) => ToolResult::ok(
                         JsonValue::object(vec![
@@ -1644,11 +1660,7 @@ impl MnemaMcpServer {
                 }
             }
             "remove" => {
-                let Some(val) = args
-                    .get("value")
-                    .or_else(|| args.get("hash"))
-                    .and_then(JsonValue::as_str)
-                else {
+                let Some(val) = value.or(hash).filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'value' or 'hash'");
                 };
                 match tombstone_remove(&mut guard.store, val) {
@@ -1670,13 +1682,23 @@ impl MnemaMcpServer {
     }
 
     fn tool_supersede(&self, args: &JsonValue) -> ToolResult {
-        let Some(new_id) = args.get("new_id").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'new_id'");
+        if let Err(e) =
+            reject_unknown_params(args, "mnema_supersede", &["new_id", "old_id", "reason"])
+        {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let new_id = match req_nonempty_str(args, "new_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let Some(old_id) = args.get("old_id").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'old_id'");
+        let old_id = match req_nonempty_str(args, "old_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let reason = args.get("reason").and_then(JsonValue::as_str).unwrap_or("");
+        let reason = match opt_str(args, "reason") {
+            Ok(v) => v.unwrap_or(""),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let McpState { store, search, .. } = &mut *guard;
         match supersede_memory(store, new_id, old_id, reason) {
@@ -1700,7 +1722,26 @@ impl MnemaMcpServer {
     }
 
     fn tool_contradictions(&self, args: &JsonValue) -> ToolResult {
-        if let Some(edge_id) = args.get("undo_edge_id").and_then(JsonValue::as_str) {
+        if let Err(e) =
+            reject_unknown_params(args, "mnema_contradictions", &["since_seq", "undo_edge_id"])
+        {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let undo_edge_id = match opt_str(args, "undo_edge_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let since_seq = match args.get("since_seq") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Int(n)) if *n >= 0 => Some(*n as u64),
+            Some(_) => {
+                return ToolResult::err(
+                    ErrorClass::InvalidParams,
+                    "invalid parameter 'since_seq': expected a non-negative integer",
+                );
+            }
+        };
+        if let Some(edge_id) = undo_edge_id {
             if self.access == Access::ReadOnly {
                 return ToolResult::err(
                     ErrorClass::PolicyDenied,
@@ -1723,7 +1764,6 @@ impl MnemaMcpServer {
             };
         }
 
-        let since_seq = args.get("since_seq").and_then(JsonValue::as_u64);
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let items = list_contradictions(&guard.store.snapshot, since_seq);
         ToolResult::ok_fenced(
@@ -1736,12 +1776,25 @@ impl MnemaMcpServer {
     }
 
     fn tool_conflict_candidates(&self, args: &JsonValue) -> ToolResult {
-        let room = args.get("room").and_then(JsonValue::as_str);
-        let threshold = args
-            .get("threshold")
-            .and_then(JsonValue::as_f64)
-            .unwrap_or(0.75);
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_conflict_candidates",
+            &["room", "threshold", "limit"],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let room = match opt_str(args, "room") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let threshold = match opt_f64_range(args, "threshold", 0.0, 1.0) {
+            Ok(v) => v.unwrap_or(0.75),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let limit = match opt_usize_range(args, "limit", 1, 500) {
+            Ok(v) => v.unwrap_or(20),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let items = conflict_candidates(&guard.store.snapshot, room, threshold, limit);
         ToolResult::ok_fenced(
@@ -1754,8 +1807,12 @@ impl MnemaMcpServer {
     }
 
     fn tool_session_audit(&self, args: &JsonValue) -> ToolResult {
-        let Some(sid) = args.get("session_id").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'session_id'");
+        if let Err(e) = reject_unknown_params(args, "mnema_session_audit", &["session_id"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let sid = match req_nonempty_str(args, "session_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let report = session_audit(&guard.store.snapshot, &guard.session, sid);
@@ -1763,8 +1820,12 @@ impl MnemaMcpServer {
     }
 
     fn tool_provenance(&self, args: &JsonValue) -> ToolResult {
-        let Some(id) = args.get("id").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'id'");
+        if let Err(e) = reject_unknown_params(args, "mnema_provenance", &["id"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let id = match req_nonempty_str(args, "id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match provenance_report(&guard.store.snapshot, id) {
@@ -1774,8 +1835,17 @@ impl MnemaMcpServer {
     }
 
     fn tool_timeline(&self, args: &JsonValue) -> ToolResult {
-        let target_id = args.get("target_id").and_then(JsonValue::as_str);
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
+        if let Err(e) = reject_unknown_params(args, "mnema_timeline", &["target_id", "limit"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let target_id = match opt_str(args, "target_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let limit = match opt_usize_range(args, "limit", 1, 500) {
+            Ok(v) => v.unwrap_or(50),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let events: Vec<JsonValue> = timeline_query(&guard.store.snapshot, target_id, limit)
             .into_iter()
@@ -1800,14 +1870,25 @@ impl MnemaMcpServer {
     }
 
     fn tool_room_create(&self, args: &JsonValue) -> ToolResult {
-        let Some(name) = args.get("name").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'name'");
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_room_create",
+            &["name", "description", "aliases"],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let name = match req_nonempty_str(args, "name") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let desc = args
-            .get("description")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        let aliases = parse_string_list(args.get("aliases"));
+        let desc = match opt_str(args, "description") {
+            Ok(v) => v.unwrap_or(""),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let aliases = match opt_string_list(args, "aliases") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match create_room(&mut guard.store, name, desc, aliases) {
             Ok(r) => ToolResult::ok(
@@ -1829,15 +1910,47 @@ impl MnemaMcpServer {
     }
 
     fn tool_room_manage(&self, args: &JsonValue) -> ToolResult {
-        let Some(room) = args.get("room").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'room'");
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_room_manage",
+            &[
+                "room",
+                "action",
+                "new_name",
+                "alias",
+                "description",
+                "reassign_to",
+            ],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let room = match req_nonempty_str(args, "room") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let Some(act_str) = args.get("action").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'action'");
+        let act_str = match req_nonempty_str(args, "action") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let new_name = match opt_str(args, "new_name") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let alias = match opt_str(args, "alias") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let description = match opt_str(args, "description") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let reassign_to = match opt_str(args, "reassign_to") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let action = match act_str {
             "rename" => {
-                let Some(n) = args.get("new_name").and_then(JsonValue::as_str) else {
+                let Some(n) = new_name.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'new_name'");
                 };
                 RoomAction::Rename {
@@ -1845,7 +1958,7 @@ impl MnemaMcpServer {
                 }
             }
             "add_alias" => {
-                let Some(a) = args.get("alias").and_then(JsonValue::as_str) else {
+                let Some(a) = alias.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'alias'");
                 };
                 RoomAction::AddAlias {
@@ -1853,27 +1966,18 @@ impl MnemaMcpServer {
                 }
             }
             "remove_alias" => {
-                let Some(a) = args.get("alias").and_then(JsonValue::as_str) else {
+                let Some(a) = alias.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'alias'");
                 };
                 RoomAction::RemoveAlias {
                     alias: a.to_string(),
                 }
             }
-            "describe" => {
-                let desc = args
-                    .get("description")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                RoomAction::Describe {
-                    description: desc.to_string(),
-                }
-            }
+            "describe" => RoomAction::Describe {
+                description: description.unwrap_or("").to_string(),
+            },
             "delete" => RoomAction::Delete {
-                reassign_to: args
-                    .get("reassign_to")
-                    .and_then(JsonValue::as_str)
-                    .map(ToString::to_string),
+                reassign_to: reassign_to.map(ToString::to_string),
             },
             other => {
                 return ToolResult::err(
@@ -1893,11 +1997,16 @@ impl MnemaMcpServer {
     }
 
     fn tool_room_link(&self, args: &JsonValue) -> ToolResult {
-        let Some(memory_id) = args.get("memory_id").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'memory_id'");
+        if let Err(e) = reject_unknown_params(args, "mnema_room_link", &["memory_id", "room"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let memory_id = match req_nonempty_str(args, "memory_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let Some(room) = args.get("room").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'room'");
+        let room = match req_nonempty_str(args, "room") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match link_memory_to_room(&mut guard.store, memory_id, room) {
@@ -1910,18 +2019,29 @@ impl MnemaMcpServer {
     }
 
     fn tool_room_memories(&self, args: &JsonValue) -> ToolResult {
-        let Some(room) = args.get("room").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'room'");
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_room_memories",
+            &["room", "include_deprecated", "include_segments", "limit"],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let room = match req_nonempty_str(args, "room") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let include_deprecated = args
-            .get("include_deprecated")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let include_segments = args
-            .get("include_segments")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
+        let include_deprecated = match opt_bool(args, "include_deprecated") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let include_segments = match opt_bool(args, "include_segments") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let limit = match opt_usize_range(args, "limit", 1, 500) {
+            Ok(v) => v.unwrap_or(50),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mems = room_memories(&guard.store.snapshot, room, include_deprecated, limit);
         let mem_json: Vec<JsonValue> = mems.iter().map(|m| m.to_json()).collect();
@@ -1941,13 +2061,18 @@ impl MnemaMcpServer {
     }
 
     fn tool_room_summary(&self, args: &JsonValue) -> ToolResult {
-        let Some(room) = args.get("room").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'room'");
+        if let Err(e) = reject_unknown_params(args, "mnema_room_summary", &["room", "persist_doc"])
+        {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let room = match req_nonempty_str(args, "room") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let persist_doc = args
-            .get("persist_doc")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
+        let persist_doc = match opt_bool(args, "persist_doc") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         if persist_doc && self.access == Access::ReadOnly {
             return ToolResult::err(
                 ErrorClass::PolicyDenied,
@@ -1962,10 +2087,17 @@ impl MnemaMcpServer {
     }
 
     fn tool_room_consolidate(&self, args: &JsonValue) -> ToolResult {
-        let Some(room) = args.get("room").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'room'");
+        if let Err(e) = reject_unknown_params(args, "mnema_room_consolidate", &["room", "actor"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let room = match req_nonempty_str(args, "room") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let actor = args.get("actor").and_then(JsonValue::as_str);
+        let actor = match opt_str(args, "actor") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let McpState { store, search, .. } = &mut *guard;
         match consolidate_room(store, self.embedder.as_ref(), room, actor) {
@@ -1984,7 +2116,10 @@ impl MnemaMcpServer {
         }
     }
 
-    fn tool_tags(&self) -> ToolResult {
+    fn tool_tags(&self, args: &JsonValue) -> ToolResult {
+        if let Err(e) = reject_unknown_params(args, "mnema_tags", &[]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let tags: Vec<JsonValue> = list_tags(&guard.store.snapshot)
             .into_iter()
@@ -2005,36 +2140,63 @@ impl MnemaMcpServer {
     }
 
     fn tool_doc_upsert(&self, args: &JsonValue) -> ToolResult {
-        let Some(slug) = args.get("slug").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'slug'");
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_doc_upsert",
+            &[
+                "id",
+                "slug",
+                "path",
+                "title",
+                "content",
+                "content_type",
+                "tags",
+                "room",
+            ],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let slug = match req_nonempty_str(args, "slug") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let Some(path) = args.get("path").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'path'");
+        let path = match req_nonempty_str(args, "path") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let Some(title) = args.get("title").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'title'");
+        let title = match req_nonempty_str(args, "title") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let Some(content) = args.get("content").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'content'");
+        let content = match req_nonempty_str(args, "content") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let id = match opt_str(args, "id") {
+            Ok(v) => v.map(ToString::to_string),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let content_type = match opt_str(args, "content_type") {
+            Ok(v) => v.map(ToString::to_string),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let tags = match opt_string_list(args, "tags") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let room = match opt_str(args, "room") {
+            Ok(v) => v.map(ToString::to_string),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let req = DocUpsertRequest {
-            id: args
-                .get("id")
-                .and_then(JsonValue::as_str)
-                .map(ToString::to_string),
+            id,
             slug: slug.to_string(),
             path: path.to_string(),
             title: title.to_string(),
             content: content.to_string(),
-            content_type: args
-                .get("content_type")
-                .and_then(JsonValue::as_str)
-                .map(ToString::to_string),
-            tags: parse_string_list(args.get("tags")),
-            room: args
-                .get("room")
-                .and_then(JsonValue::as_str)
-                .map(ToString::to_string),
+            content_type,
+            tags,
+            room,
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let McpState { store, search, .. } = &mut *guard;
@@ -2055,12 +2217,23 @@ impl MnemaMcpServer {
     }
 
     fn tool_doc_get(&self, args: &JsonValue) -> ToolResult {
-        let Some(id_or_slug) = args
-            .get("id_or_slug")
-            .or_else(|| args.get("slug"))
-            .or_else(|| args.get("id"))
-            .and_then(JsonValue::as_str)
-        else {
+        if let Err(e) = reject_unknown_params(args, "mnema_doc_get", &["id_or_slug", "slug", "id"])
+        {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let a = match opt_str(args, "id_or_slug") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let b = match opt_str(args, "slug") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let c = match opt_str(args, "id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let Some(id_or_slug) = a.or(b).or(c).filter(|s| !s.trim().is_empty()) else {
             return ToolResult::err(ErrorClass::InvalidParams, "missing 'id_or_slug'");
         };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2071,9 +2244,25 @@ impl MnemaMcpServer {
     }
 
     fn tool_doc_list(&self, args: &JsonValue) -> ToolResult {
-        let path_prefix = args.get("path_prefix").and_then(JsonValue::as_str);
-        let room = args.get("room").and_then(JsonValue::as_str);
-        let content_type = args.get("content_type").and_then(JsonValue::as_str);
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_doc_list",
+            &["path_prefix", "room", "content_type"],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let path_prefix = match opt_str(args, "path_prefix") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let room = match opt_str(args, "room") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let content_type = match opt_str(args, "content_type") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let docs: Vec<JsonValue> = doc_list(&guard.store.snapshot, path_prefix, room, content_type)
             .iter()
@@ -2089,10 +2278,17 @@ impl MnemaMcpServer {
     }
 
     fn tool_doc_search(&self, args: &JsonValue) -> ToolResult {
-        let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
+        if let Err(e) = reject_unknown_params(args, "mnema_doc_search", &["query", "limit"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let q = match req_nonempty_str(args, "query") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(10) as usize;
+        let limit = match opt_usize_range(args, "limit", 1, 200) {
+            Ok(v) => v.unwrap_or(10),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let results: Vec<JsonValue> =
             doc_search(&guard.store.snapshot, self.embedder.as_ref(), q, limit)
@@ -2114,15 +2310,32 @@ impl MnemaMcpServer {
     }
 
     fn tool_doc_similar(&self, args: &JsonValue) -> ToolResult {
-        let Some(id_or_slug) = args
-            .get("id_or_slug")
-            .or_else(|| args.get("slug"))
-            .or_else(|| args.get("id"))
-            .and_then(JsonValue::as_str)
-        else {
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_doc_similar",
+            &["id_or_slug", "slug", "id", "limit"],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let a = match opt_str(args, "id_or_slug") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let b = match opt_str(args, "slug") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let c = match opt_str(args, "id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let Some(id_or_slug) = a.or(b).or(c).filter(|s| !s.trim().is_empty()) else {
             return ToolResult::err(ErrorClass::InvalidParams, "missing 'id_or_slug'");
         };
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(10) as usize;
+        let limit = match opt_usize_range(args, "limit", 1, 200) {
+            Ok(v) => v.unwrap_or(10),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match doc_similar(&guard.store.snapshot, id_or_slug, limit) {
             Ok(items) => {
@@ -2148,12 +2361,24 @@ impl MnemaMcpServer {
     }
 
     fn tool_doc_delete(&self, args: &JsonValue) -> ToolResult {
-        let Some(id_or_slug) = args
-            .get("id_or_slug")
-            .or_else(|| args.get("slug"))
-            .or_else(|| args.get("id"))
-            .and_then(JsonValue::as_str)
-        else {
+        if let Err(e) =
+            reject_unknown_params(args, "mnema_doc_delete", &["id_or_slug", "slug", "id"])
+        {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let a = match opt_str(args, "id_or_slug") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let b = match opt_str(args, "slug") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let c = match opt_str(args, "id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let Some(id_or_slug) = a.or(b).or(c).filter(|s| !s.trim().is_empty()) else {
             return ToolResult::err(ErrorClass::InvalidParams, "missing 'id_or_slug'");
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2168,10 +2393,17 @@ impl MnemaMcpServer {
     }
 
     fn tool_skill_search(&self, args: &JsonValue) -> ToolResult {
-        let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
+        if let Err(e) = reject_unknown_params(args, "mnema_skill_search", &["query", "limit"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let q = match req_nonempty_str(args, "query") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(10) as usize;
+        let limit = match opt_usize_range(args, "limit", 1, 200) {
+            Ok(v) => v.unwrap_or(10),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let items: Vec<JsonValue> =
             skill_search(&guard.store.snapshot, self.embedder.as_ref(), q, limit)
@@ -2193,7 +2425,13 @@ impl MnemaMcpServer {
     }
 
     fn tool_skill_list(&self, args: &JsonValue) -> ToolResult {
-        let status = args.get("status").and_then(JsonValue::as_str);
+        if let Err(e) = reject_unknown_params(args, "mnema_skill_list", &["status"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let status = match opt_str(args, "status") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let items: Vec<JsonValue> = skill_list(&guard.store.snapshot, status)
             .iter()
@@ -2209,12 +2447,24 @@ impl MnemaMcpServer {
     }
 
     fn tool_skill_show(&self, args: &JsonValue) -> ToolResult {
-        let Some(id_or_name) = args
-            .get("id_or_name")
-            .or_else(|| args.get("name"))
-            .or_else(|| args.get("id"))
-            .and_then(JsonValue::as_str)
-        else {
+        if let Err(e) =
+            reject_unknown_params(args, "mnema_skill_show", &["id_or_name", "name", "id"])
+        {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let a = match opt_str(args, "id_or_name") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let b = match opt_str(args, "name") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let c = match opt_str(args, "id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let Some(id_or_name) = a.or(b).or(c).filter(|s| !s.trim().is_empty()) else {
             return ToolResult::err(ErrorClass::InvalidParams, "missing 'id_or_name'");
         };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2225,15 +2475,32 @@ impl MnemaMcpServer {
     }
 
     fn tool_skill_similar(&self, args: &JsonValue) -> ToolResult {
-        let Some(id_or_name) = args
-            .get("id_or_name")
-            .or_else(|| args.get("name"))
-            .or_else(|| args.get("id"))
-            .and_then(JsonValue::as_str)
-        else {
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_skill_similar",
+            &["id_or_name", "name", "id", "limit"],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let a = match opt_str(args, "id_or_name") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let b = match opt_str(args, "name") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let c = match opt_str(args, "id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let Some(id_or_name) = a.or(b).or(c).filter(|s| !s.trim().is_empty()) else {
             return ToolResult::err(ErrorClass::InvalidParams, "missing 'id_or_name'");
         };
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(10) as usize;
+        let limit = match opt_usize_range(args, "limit", 1, 200) {
+            Ok(v) => v.unwrap_or(10),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match skill_similar(
             &guard.store.snapshot,
@@ -2264,22 +2531,51 @@ impl MnemaMcpServer {
     }
 
     fn tool_skill_propose(&self, args: &JsonValue) -> ToolResult {
-        let action = args
-            .get("action")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("propose");
-        let author = args
-            .get("author")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("mcp-agent");
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_skill_propose",
+            &[
+                "action",
+                "name",
+                "id_or_name",
+                "content",
+                "version",
+                "author",
+            ],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let action = match opt_str(args, "action") {
+            Ok(v) => v.unwrap_or("propose"),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let author = match opt_str(args, "author") {
+            Ok(v) => v.unwrap_or("mcp-agent"),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let name = match opt_str(args, "name") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let id_or_name_opt = match opt_str(args, "id_or_name") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let content_opt = match opt_str(args, "content") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let version_opt = match opt_usize_range(args, "version", 1, 1_000_000) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
         match action {
             "propose" => {
-                let Some(content) = args.get("content").and_then(JsonValue::as_str) else {
+                let Some(content) = content_opt.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'content'");
                 };
-                let name = args.get("name").and_then(JsonValue::as_str);
                 match skill_propose(
                     &mut guard.store,
                     &self.config,
@@ -2307,14 +2603,11 @@ impl MnemaMcpServer {
                 }
             }
             "approve" => {
-                let Some(id_or_name) = args
-                    .get("name")
-                    .or_else(|| args.get("id_or_name"))
-                    .and_then(JsonValue::as_str)
+                let Some(id_or_name) = name.or(id_or_name_opt).filter(|s| !s.trim().is_empty())
                 else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'name'");
                 };
-                let Some(version) = args.get("version").and_then(JsonValue::as_u64) else {
+                let Some(version) = version_opt else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'version'");
                 };
                 match skill_approve(
@@ -2330,14 +2623,11 @@ impl MnemaMcpServer {
                 }
             }
             "revert" => {
-                let Some(id_or_name) = args
-                    .get("name")
-                    .or_else(|| args.get("id_or_name"))
-                    .and_then(JsonValue::as_str)
+                let Some(id_or_name) = name.or(id_or_name_opt).filter(|s| !s.trim().is_empty())
                 else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'name'");
                 };
-                let Some(version) = args.get("version").and_then(JsonValue::as_u64) else {
+                let Some(version) = version_opt else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'version'");
                 };
                 match skill_revert(
@@ -2360,34 +2650,56 @@ impl MnemaMcpServer {
     }
 
     fn tool_link(&self, args: &JsonValue) -> ToolResult {
-        let Some(source) = args
-            .get("source")
-            .or_else(|| args.get("source_id"))
-            .and_then(JsonValue::as_str)
-        else {
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_link",
+            &[
+                "source",
+                "source_id",
+                "target",
+                "target_id",
+                "edge_type",
+                "context",
+            ],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let s1 = match opt_str(args, "source") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let s2 = match opt_str(args, "source_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let Some(source) = s1.or(s2).filter(|s| !s.trim().is_empty()) else {
             return ToolResult::err(ErrorClass::InvalidParams, "missing 'source'");
         };
-        let Some(target) = args
-            .get("target")
-            .or_else(|| args.get("target_id"))
-            .and_then(JsonValue::as_str)
-        else {
+        let t1 = match opt_str(args, "target") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let t2 = match opt_str(args, "target_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let Some(target) = t1.or(t2).filter(|s| !s.trim().is_empty()) else {
             return ToolResult::err(ErrorClass::InvalidParams, "missing 'target'");
         };
-        let et_str = args
-            .get("edge_type")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("related_to");
+        let et_str = match opt_str(args, "edge_type") {
+            Ok(v) => v.unwrap_or("related_to"),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let Some(edge_type) = EdgeType::parse(et_str) else {
             return ToolResult::err(
                 ErrorClass::InvalidParams,
                 format!("invalid edge_type '{et_str}'"),
             );
         };
-        let context = args
-            .get("context")
-            .and_then(JsonValue::as_str)
-            .map(ToString::to_string);
+        let context = match opt_str(args, "context") {
+            Ok(v) => v.map(ToString::to_string),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match link_memories(&mut guard.store, source, target, edge_type, context) {
             Ok(edge) => {
@@ -2411,11 +2723,21 @@ impl MnemaMcpServer {
     }
 
     fn tool_related(&self, args: &JsonValue) -> ToolResult {
-        let Some(id) = args.get("id").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'id'");
+        if let Err(e) = reject_unknown_params(args, "mnema_related", &["id", "depth", "limit"]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let id = match req_nonempty_str(args, "id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let depth = args.get("depth").and_then(JsonValue::as_u64).unwrap_or(2) as usize;
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
+        let depth = match opt_usize_range(args, "depth", 1, 6) {
+            Ok(v) => v.unwrap_or(2),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let limit = match opt_usize_range(args, "limit", 1, 500) {
+            Ok(v) => v.unwrap_or(50),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match related_walk(&guard.store.snapshot, id, depth, limit) {
             Ok(val) => ToolResult::ok_fenced(val.to_json_string()),
@@ -2424,28 +2746,57 @@ impl MnemaMcpServer {
     }
 
     fn tool_graph_query(&self, args: &JsonValue) -> ToolResult {
-        let Some(entity) = args
-            .get("entity")
-            .or_else(|| args.get("query"))
-            .and_then(JsonValue::as_str)
-        else {
+        if let Err(e) =
+            reject_unknown_params(args, "mnema_graph_query", &["entity", "query", "limit"])
+        {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let a = match opt_str(args, "entity") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let b = match opt_str(args, "query") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let Some(entity) = a.or(b).filter(|s| !s.trim().is_empty()) else {
             return ToolResult::err(ErrorClass::InvalidParams, "missing 'entity'");
         };
-        let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
+        let limit = match opt_usize_range(args, "limit", 1, 500) {
+            Ok(v) => v.unwrap_or(50),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ToolResult::ok_fenced(query_graph(&guard.store.snapshot, entity, limit).to_json_string())
     }
 
     fn tool_graph_edge(&self, args: &JsonValue) -> ToolResult {
-        let Some(memory_id) = args.get("memory_id").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'memory_id'");
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_graph_edge",
+            &["memory_id", "doc_id", "atlas_ref", "relation"],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let memory_id = match req_nonempty_str(args, "memory_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let doc_id = match opt_str(args, "doc_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let atlas_ref = match opt_str(args, "atlas_ref") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let relation = match opt_str(args, "relation") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(doc_id) = args.get("doc_id").and_then(JsonValue::as_str) {
-            let rel = args
-                .get("relation")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("references_doc");
+        if let Some(doc_id) = doc_id {
+            let rel = relation.unwrap_or("references_doc");
             return match link_doc(&mut guard.store, memory_id, doc_id, rel) {
                 Ok(e) => ToolResult::ok(
                     JsonValue::object(vec![
@@ -2459,11 +2810,8 @@ impl MnemaMcpServer {
                 Err(e) => map_memory_err(e),
             };
         }
-        if let Some(atlas_ref) = args.get("atlas_ref").and_then(JsonValue::as_str) {
-            let rel = args
-                .get("relation")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("references_graph");
+        if let Some(atlas_ref) = atlas_ref {
+            let rel = relation.unwrap_or("references_graph");
             return match link_atlas(&mut guard.store, memory_id, atlas_ref, rel) {
                 Ok(e) => ToolResult::ok(
                     JsonValue::object(vec![
@@ -2484,22 +2832,54 @@ impl MnemaMcpServer {
     }
 
     fn tool_capture(&self, args: &JsonValue) -> ToolResult {
-        let Some(action) = args.get("action").and_then(JsonValue::as_str) else {
-            return ToolResult::err(ErrorClass::InvalidParams, "missing 'action'");
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_capture",
+            &[
+                "action",
+                "session_id",
+                "role",
+                "content",
+                "max_items",
+                "batch_id",
+                "actor",
+            ],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let action = match req_nonempty_str(args, "action") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let session_id = match opt_str(args, "session_id") {
+            Ok(v) => v.unwrap_or("default"),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let role = match opt_str(args, "role") {
+            Ok(v) => v.unwrap_or("user"),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let content_opt = match opt_str(args, "content") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let max_items = match opt_usize_range(args, "max_items", 1, 500) {
+            Ok(v) => v.unwrap_or(50),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let batch_id_opt = match opt_str(args, "batch_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let actor = match opt_str(args, "actor") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let McpState { store, search, .. } = &mut *guard;
         match action {
             "enqueue" => {
-                let session_id = args
-                    .get("session_id")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("default");
-                let role = args
-                    .get("role")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("user");
-                let Some(content) = args.get("content").and_then(JsonValue::as_str) else {
+                let Some(content) = content_opt.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'content'");
                 };
                 match enqueue_observation(store, &self.config, session_id, role, content, None) {
@@ -2516,10 +2896,6 @@ impl MnemaMcpServer {
                 }
             }
             "process" => {
-                let max_items = args
-                    .get("max_items")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(50) as usize;
                 match process_capture_batch(
                     store,
                     &self.config,
@@ -2535,10 +2911,9 @@ impl MnemaMcpServer {
                 }
             }
             "withdraw" => {
-                let Some(batch_id) = args.get("batch_id").and_then(JsonValue::as_str) else {
+                let Some(batch_id) = batch_id_opt.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'batch_id'");
                 };
-                let actor = args.get("actor").and_then(JsonValue::as_str);
                 match withdraw_batch(store, batch_id, actor) {
                     Ok(count) => {
                         search.reindex(&store.snapshot);
@@ -2640,7 +3015,10 @@ impl MnemaMcpServer {
         }
     }
 
-    fn tool_stats(&self) -> ToolResult {
+    fn tool_stats(&self, args: &JsonValue) -> ToolResult {
+        if let Err(e) = reject_unknown_params(args, "mnema_stats", &[]) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
         ToolResult::ok(self.build_stats_json().to_json_string())
     }
 

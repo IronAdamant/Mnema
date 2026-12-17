@@ -27,7 +27,7 @@ Think of Mnema like a **bound engineering lab notebook paired with a librarian w
 
 ## Technical Reference
 
-> **AI coding agents:** Read [AGENTS.md](AGENTS.md) first for the single-file module map, Patch 1-8 and P1-P5 invariants, complete CLI/MCP contracts, and exact build/lint/test commands.
+> **AI coding agents:** Read [AGENTS.md](AGENTS.md) first for the single-file module map, safety invariants, complete CLI/MCP contracts, and exact build/lint/test commands.
 
 ### Overview & Guarantees
 
@@ -40,7 +40,7 @@ Mnema (`v0.1.1`, Schema v1) is a clean-room, zero-dependency, pure-`std` Rust bi
 
 ### Architecture, Formats & Algorithms
 
-- **Fail-closed configuration (`src/config.rs`, Patches 1-6):** Global `mnema.toml` MUST explicitly declare `[write]` (`auto_link`, `dedup`, `content_edges`), `[import]` (`dedup_content`), and `[recall_boost]` (`salience`, `recency`) or loading fails closed. Verbatim defaults keep all silent write mutations `false` and recall boosts `0.0/0.0`. Project-local TOML overrides pass through `velum::toml::strip_untrusted_project_keys` (stripping all 16 security-sensitive keys) before deep-merge.
+- **Fail-closed configuration (`src/config.rs`):** Global `mnema.toml` MUST explicitly declare `[write]` (`auto_link`, `dedup`, `content_edges`), `[import]` (`dedup_content`), and `[recall_boost]` (`salience`, `recency`) or loading fails closed. Verbatim defaults keep all silent write mutations `false` and recall boosts `0.0/0.0`. Project-local TOML overrides pass through `velum::toml::strip_untrusted_project_keys` (stripping all 16 security-sensitive keys) before deep-merge.
 - **3-tier offline embedder cascade (`src/embedder.rs`, `src/transformer.rs`):**
   1. Built-in `LexicalHashEmbedder` (`lexical-hash-v1-256`, 256-dim hashed bag-of-words + character trigrams, zero model files required; default tier for keyword and fuzzy-word recall).
   2. Optional local `Model2VecEmbedder` (`.mvec` static token tables, if supplied on disk).
@@ -51,12 +51,12 @@ Mnema (`v0.1.1`, Schema v1) is a clean-room, zero-dependency, pure-`std` Rust bi
   - `QVecIndex` (L2-normalised `i8` quantised vectors with 8-wide unrolled dot product and tombstone auto-compaction) with automatic promotion to deterministic `HnswIndex` (`M=16`, `M0=32`, `ef_construction=200`, SplitMix64 levels, exact `f32` rerank) at `hnsw_threshold` (`25000`), backed by `#mnema-keys\t<sha256>\t<rows>` sidecar persistence verified and rebuilt on writable load (`vectors.keys`).
   - Field-weighted `Bm25Index` (title/room `2.0`, tags `1.5`, content `1.0`, CJK bigrams, phrase bonus) + gated fuzzy rescue (`TrigramIndex` with 10% selectivity guard at corpus `>= 30`, true `damerau_levenshtein`, monotonic `jaro_winkler`, 128-perm Mersenne-prime `MinHashLsh`).
   - Four strategies: `vector` (default), `fusion`, `hybrid`, `bm25`; 256-entry pre-boost LRU `RecallCache`; stopword-aware relevance floor so unrelated queries return empty with a one-sentence `why_empty`; bitemporal `--at` & `--valid-at` (epoch ms or ISO-8601 UTC dates); exact-word `--strict`; min-max MMR `--diverse`; `--pack` budget; side-effect-free `--explain` and `--enrich`; on-demand read-only live sibling store reading with zero prior sync step.
-- **Production safety features (`P1-P5`, `src/memory.rs`, `src/rooms.rs`, `src/dream.rs`, `src/docs.rs`, `src/skills.rs`, `src/capture.rs`):**
-  - **P1 Atomic links:** `links: [{target, edge_type}]` validated pre-commit (prefix resolution, self-loop refusal, `caller_valid_until_set` preservation) in a single WAL transaction.
-  - **P2 Skill lifecycle:** `SKILL.md` frontmatter linting, deterministic SHA-256 `package_hash`, isolated `content_type = "skill"` mirroring, draft proposal (`skill_propose`), append-only `skill_ledger`, and admin-gated `approve`/`revert` maintaining a single `is_current` version.
-  - **P3 Read-only conflict scan:** `conflict_candidates` performs same-room cosine scanning with zero store mutation.
-  - **P4 Quarantined capture queue:** `<50ms` `enqueue_observation` (2000-char tool cap, privacy redaction, SHA-256 dedup), lock-free 15-min lease `process_capture_batch` into `capture:inbox` (`AuthorType::Agent`, `TrustTier::Observed`, mandatory `"unreviewed"` tag), and idempotent `withdraw_batch`.
-  - **P5 Dynamic MCP schemas & admin gates:** `tools/list` dynamically reflects `cfg.default_strategy`; mutating `mnema_dream(dry_run=false)`, bulk `mnema_forget`, and `mnema_skill_propose(action="approve"|"revert")` fail closed over MCP unless explicitly enabled in `[admin_policy]`.
+- **Production safety features (`src/memory.rs`, `src/rooms.rs`, `src/dream.rs`, `src/docs.rs`, `src/skills.rs`, `src/capture.rs`):**
+  - **Atomic links:** `links: [{target, edge_type}]` validated pre-commit (prefix resolution, self-loop refusal, `caller_valid_until_set` preservation) in a single WAL transaction.
+  - **Skill lifecycle:** `SKILL.md` frontmatter linting, deterministic SHA-256 `package_hash`, isolated `content_type = "skill"` mirroring, draft proposal (`skill_propose`), append-only `skill_ledger`, and admin-gated `approve`/`revert` maintaining a single `is_current` version.
+  - **Read-only conflict scan:** `conflict_candidates` performs same-room cosine scanning with zero store mutation.
+  - **Quarantined capture queue:** `<50ms` `enqueue_observation` (2000-char tool cap, privacy redaction, SHA-256 dedup), lock-free 15-min lease `process_capture_batch` into `capture:inbox` (`AuthorType::Agent`, `TrustTier::Observed`, mandatory `"unreviewed"` tag), and idempotent `withdraw_batch`.
+  - **Dynamic MCP schemas & admin gates:** `tools/list` dynamically reflects `cfg.default_strategy`; mutating `mnema_dream(dry_run=false)`, bulk `mnema_forget`, and `mnema_skill_propose(action="approve"|"revert")` fail closed over MCP unless explicitly enabled in `[admin_policy]`.
   - **Permanent Rejected-Value Tombstones:** NFKC + 23-range invisible-stripped + fixpoint-casefolded SHA-256 hashes survive Phase 6 Dream pruning and reject resurrection (`409 rejected_value`).
 
 ### CLI Quickstart (27 Subcommands)
@@ -65,7 +65,7 @@ Mnema (`v0.1.1`, Schema v1) is a clean-room, zero-dependency, pure-`std` Rust bi
 # Initialise MNEMA_HOME (~/.mnema or --home DIR) with fail-closed verbatim mnema.toml
 mnema init
 
-# Store a memory with room, tags, provenance, and atomic P1 link
+# Store a memory with room, tags, provenance, and atomic link
 mnema remember "Prefer WAL mode for local stores" --room arch:storage --tag durability --type decision --json
 
 # Recall across local memories, docs, and read-only Mem-Harness tandem stores
@@ -122,24 +122,23 @@ Control exposed groups with `MNEMA_TOOLS` (allowlist; `core` is always on) and `
 | `mnema_tombstone_manage` | Write (Destructive) | List, add, or remove permanent NFKC rejected-value tombstones | `action` (`list`/`add`/`remove`), `value?`, `reason?`, `actor?` |
 | `mnema_supersede` | Write | Atomically supersede an older memory preserving `caller_valid_until_set` | `new_id`, `old_id`, `reason?` |
 | `mnema_contradictions` | Read | List contradiction edges (or undo by `undo_edge_id` in ReadWrite mode) | `since_seq?`, `undo_edge_id?` |
-| `mnema_conflict_candidates` | Read | P3 strictly read-only same-room cosine scan for candidate conflicts | `room?`, `threshold?`, `limit?` |
+| `mnema_conflict_candidates` | Read | Strictly read-only same-room cosine scan for candidate conflicts | `room?`, `threshold?`, `limit?` |
 | `mnema_session_audit` | Read | Inspect writes, unlinked writes, supersedes, and contradictions for a session | `session_id` |
 | `mnema_provenance` | Read | Full provenance, edges, tombstone check, and timeline history | `id` |
 | `mnema_timeline` | Read | Chronological audit timeline events | `target_id?`, `limit?` |
 
-#### Rooms Tools (9)
+#### Rooms Tools (6 primary; 3 aliases in off-by-default `aliases`)
 
 | Tool | Access | Purpose | Key Parameters |
 | --- | --- | --- | --- |
 | `mnema_room_create` | Write | Create a `category:title` room with optional aliases | `name`, `description?`, `aliases?` |
 | `mnema_room_manage` | Write (Destructive) | Rename, alias, unalias, describe, or delete+reassign a room | `room`, `action`, `new_name?`, `alias?`, `description?`, `reassign_to?` |
 | `mnema_room_link` | Write | Assign a memory to a room (resolving aliases) | `memory_id`, `room` |
-| `mnema_room_recall` | Read | Room-scoped recall (dynamic default strategy) | `room`, `query`, plus `mnema_recall` options |
-| `mnema_room_memories` | Read | List memories and LycheeMemory V2 topic segments (`cosine < 0.45` split) | `room`, `include_deprecated?`, `include_segments?`, `limit?` |
-| `mnema_room_search` | Read | Lexical BM25 search scoped to a single room | `room`, `query`, `limit?` |
 | `mnema_room_summary` | Read | LLM-free tag-cluster room summary (optional `persist_doc` in ReadWrite) | `room`, `persist_doc?` |
 | `mnema_room_consolidate` | Write | Provenance-guarded consolidation (`TrustTier` non-amplification + hedge preservation) | `room`, `actor?` |
 | `mnema_tags` | Read | List all tags across live memories with counts | *(none)* |
+
+Off-by-default aliases (enable with `MNEMA_TOOLS=all,aliases`): `mnema_search`, `mnema_room_recall`, `mnema_room_search`, `mnema_room_memories` (folded into `mnema_recall` and `mnema_list`).
 
 #### Documents Tools (6)
 
@@ -148,7 +147,7 @@ Control exposed groups with `MNEMA_TOOLS` (allowlist; `core` is always on) and `
 | `mnema_doc_upsert` | Write | Upsert hierarchical document (max depth 10, unique slug, fence-aware chunking) | `slug`, `path`, `title`, `content`, `id?`, `content_type?`, `tags?`, `room?` |
 | `mnema_doc_get` | Read | Retrieve document by ID, slug, or unique prefix | `id_or_slug` |
 | `mnema_doc_list` | Read | List documents by path prefix, room, or content type | `path_prefix?`, `room?`, `content_type?` |
-| `mnema_doc_search` | Read | Semantic + lexical search over hierarchical documents | `query`, `limit?` |
+| `mnema_doc_search` | Read | Keyword and vector search over hierarchical documents | `query`, `limit?` |
 | `mnema_doc_similar` | Read | Find documents with similar mean-chunk embeddings | `id_or_slug`, `limit?` |
 | `mnema_doc_delete` | Write (Destructive) | Delete document by ID or slug | `id_or_slug` |
 
@@ -160,7 +159,7 @@ Control exposed groups with `MNEMA_TOOLS` (allowlist; `core` is always on) and `
 | `mnema_skill_list` | Read | List personal skills filtered by version status (`draft`/`approved`) | `status?` |
 | `mnema_skill_show` | Read | Show full `SKILL.md` versions, hashes, and lint warnings | `id_or_name` |
 | `mnema_skill_similar` | Read | Find similar personal skills | `id_or_name`, `limit?` |
-| `mnema_skill_propose` | Write | P2 skill lifecycle: propose linted draft, or admin-gated `approve`/`revert` | `action?`, `name?`, `content?`, `version?`, `author?` |
+| `mnema_skill_propose` | Write | Skill lifecycle: propose linted draft, or admin-gated `approve`/`revert` | `action?`, `name?`, `content?`, `version?`, `author?` |
 
 #### Graph, Capture & Hygiene Tools (7)
 
@@ -170,8 +169,8 @@ Control exposed groups with `MNEMA_TOOLS` (allowlist; `core` is always on) and `
 | `mnema_related` | Read | In-process BFS walk across `memory_edges`, `memory_doc_edges`, `memory_graph_edges` | `id`, `depth?`, `limit?` |
 | `mnema_graph_query` | Read | Query edges matching a memory, doc slug, or `atlas:<repo>::<node>` ref | `entity`, `limit?` |
 | `mnema_graph_edge` | Write | Create strictly separated `memory_doc_edges` or `memory_graph_edges` entry | `memory_id`, `doc_id?`, `atlas_ref?`, `relation?` |
-| `mnema_capture` | Write | P4 quarantined capture queue (`enqueue`, `process`, `withdraw`) | `action`, `session_id?`, `role?`, `content?`, `max_items?`, `batch_id?`, `actor?` |
-| `mnema_dream` | Write (Destructive) | Run/resume 7-phase Dream Cycle (`dry_run=false` admin-gated over MCP) | `dry_run?`, `max_slices?`, `resume_run_id?` |
+| `mnema_capture` | Write | Quarantined capture queue (`enqueue`, `process`, `withdraw`) | `action`, `session_id?`, `role?`, `content?`, `max_items?`, `batch_id?`, `actor?` |
+| `mnema_dream` | Write (Destructive) | Run/resume 7-phase Dream Cycle (`dry_run=false` admin-gated over MCP; Phase 6 respects `min_age_days`) | `dry_run?`, `max_slices?`, `min_age_days?`, `resume_run_id?` |
 | `mnema_stats` | Read | Store statistics, counts, backup freshness, and active policy config | *(none)* |
 
 #### MCP Resources (4)
