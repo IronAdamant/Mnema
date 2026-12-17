@@ -1,32 +1,26 @@
-//! 4-Tier Zero-Dependency Embedder Cascade + Safety & Caching Decorators:
-//! - Tier 0: [`LexicalHashEmbedder`] — 0 MB deterministic char-trigram + word-token signed
+﻿//! 3-Tier Offline Zero-Dependency Embedder Cascade + Safety & Caching Decorators:
+//! - Tier 0: [`LexicalHashEmbedder`] â€” 0 MB deterministic char-trigram + word-token signed
 //!   feature-hashing dense projector (`256d`, L2-normalized).
-//! - Tier 1: [`Model2VecEmbedder`] — flat `.mvec` static `vocab -> i8[dims]` lookup table
+//! - Tier 1: [`Model2VecEmbedder`] â€” flat `.mvec` static `vocab -> i8[dims]` lookup table
 //!   with `<0.05ms` mean-pool L2 embedding.
-//! - Tier 2: [`TransformerEmbedder`] — wraps [`crate::transformer::QuantizedTransformer`].
-//! - Tier 3: [`OllamaEmbedder`] (pure-`std` `TcpStream` HTTP POST to loopback `/api/embed`,
-//!   SSRF-validated via `velum::ssrf`) & [`OpenAiEmbedder`] (via `velum::os_tools::curl_request`
-//!   passing auth exclusively over stdin `-K -`).
+//! - Tier 2: [`TransformerEmbedder`] â€” wraps [`crate::transformer::QuantizedTransformer`].
 //! - Decorators: [`DimensionCheckEmbedder`], [`CachedEmbedder`] (persistent CRC32C
 //!   `embed_cache.wal` keyed by `SHA256(identity \0 text)`), and [`FallbackEmbedder`]
 //!   (NEVER caches fallback vectors under the primary key!).
+//!
+//! No network or external model-service calls are made by Mnema.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crate::config::MnemaConfig;
 use crate::fuzzy::{char_trigrams, split_identifier};
 use crate::transformer::QuantizedTransformer;
 use crate::vec_index::l2_normalize;
 use crate::velum::crypto::{crc32c, ct_eq, random_hex, sha256, sha256_hex};
-use crate::velum::json::JsonValue;
-use crate::velum::os_tools::curl_request;
-use crate::velum::ssrf::{validate_and_resolve, ResolvedTarget};
 
 pub const MVEC_MAGIC: &[u8; 4] = b"MVEC";
 pub const MVEC_VERSION: u32 = 1;
@@ -99,7 +93,7 @@ impl Embedder for LexicalHashEmbedder {
             hash_project(&mut acc, b"b:", bigram.as_bytes(), 1.5);
         }
 
-        // 3. Character 3-grams (weight 1.0) — provides typo & morphological smoothness.
+        // 3. Character 3-grams (weight 1.0) â€” provides typo & morphological smoothness.
         for g in char_trigrams(trimmed) {
             hash_project(&mut acc, b"g:", g.as_bytes(), 1.0);
         }
@@ -165,7 +159,7 @@ struct MvecEntry {
     quant: Vec<i8>,
 }
 
-/// Static quantized vocabulary embedding table (`.mvec`) for sub-50µs mean-pool embedding.
+/// Static quantized vocabulary embedding table (`.mvec`) for sub-50Âµs mean-pool embedding.
 #[derive(Debug, Clone)]
 pub struct Model2VecEmbedder {
     identity: String,
@@ -417,292 +411,6 @@ impl Embedder for TransformerEmbedder {
     fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
         self.model.encode(text)
     }
-}
-
-// ============================================================================
-// Tier 3: OllamaEmbedder (Loopback Pure-std TcpStream) & OpenAiEmbedder (curl -K -)
-// ============================================================================
-
-/// Pure-`std` `TcpStream` HTTP/1.1 client for local loopback Ollama `/api/embed`.
-#[derive(Debug, Clone)]
-pub struct OllamaEmbedder {
-    target: ResolvedTarget,
-    model: String,
-    dims: usize,
-    identity: String,
-    timeout: Duration,
-}
-
-impl OllamaEmbedder {
-    /// Validate `url` via `velum::ssrf` and enforce strictly loopback IP targeting.
-    pub fn new(url: &str, model: String, dims: usize) -> Result<Self, String> {
-        let target = validate_and_resolve(url, true)
-            .map_err(|e| format!("Ollama URL failed SSRF validation: {e}"))?;
-        if !target.addr.ip().is_loopback() {
-            return Err(format!(
-                "OllamaEmbedder requires a loopback address, refused '{}'",
-                target.addr.ip()
-            ));
-        }
-        if target.scheme != "http" {
-            return Err("OllamaEmbedder pure-std TcpStream transport requires http://".to_string());
-        }
-        let identity = format!("ollama:{model}:{dims}");
-        Ok(Self {
-            target,
-            model,
-            dims: dims.max(1),
-            identity,
-            timeout: Duration::from_secs(15),
-        })
-    }
-
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    fn endpoint_path(&self) -> String {
-        if self.target.path_and_query == "/" || self.target.path_and_query.is_empty() {
-            "/api/embed".to_string()
-        } else {
-            self.target.path_and_query.clone()
-        }
-    }
-}
-
-impl Embedder for OllamaEmbedder {
-    fn identity(&self) -> &str {
-        &self.identity
-    }
-
-    fn dims(&self) -> usize {
-        self.dims
-    }
-
-    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
-        let payload = JsonValue::object(vec![
-            ("model", JsonValue::Str(self.model.clone())),
-            ("input", JsonValue::Str(text.to_string())),
-        ])
-        .to_json_string();
-        let body_bytes = payload.as_bytes();
-        let path = self.endpoint_path();
-        let host_hdr = format!("{}:{}", self.target.host, self.target.port);
-
-        let mut stream = TcpStream::connect_timeout(&self.target.addr, self.timeout)
-            .map_err(|e| format!("failed to connect to Ollama {}: {e}", self.target.addr))?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
-
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body_bytes.len()
-        );
-        stream
-            .write_all(req.as_bytes())
-            .and_then(|()| stream.write_all(body_bytes))
-            .and_then(|()| stream.flush())
-            .map_err(|e| format!("failed sending Ollama HTTP request: {e}"))?;
-
-        let (status, resp_body) = read_http_response(&mut stream, 16 * 1024 * 1024)?;
-        if !(200..300).contains(&status) {
-            return Err(format!("Ollama returned HTTP status {status}"));
-        }
-        let resp_str = std::str::from_utf8(&resp_body)
-            .map_err(|e| format!("Ollama response is not valid UTF-8: {e}"))?;
-        let json = JsonValue::parse(resp_str)
-            .map_err(|e| format!("Ollama response JSON parse error: {e}"))?;
-
-        // Support both `/api/embed` (`{"embeddings": [[...]]}`) and legacy `{"embedding": [...]}`.
-        let arr = json
-            .get("embeddings")
-            .and_then(JsonValue::as_array)
-            .and_then(|outer| outer.first())
-            .and_then(JsonValue::as_array)
-            .or_else(|| json.get("embedding").and_then(JsonValue::as_array))
-            .ok_or_else(|| "Ollama response missing 'embeddings' array".to_string())?;
-
-        let mut vec = Vec::with_capacity(arr.len());
-        for item in arr {
-            let f = item
-                .as_f64()
-                .ok_or_else(|| "Ollama embedding element is not numeric".to_string())?;
-            vec.push(f as f32);
-        }
-        Ok(l2_normalize(&vec))
-    }
-}
-
-/// Optional remote OpenAI-compatible embeddings using `velum::os_tools::curl_request`
-/// (passes `Authorization: Bearer ...` strictly via stdin `-K -`, never on `argv`).
-#[derive(Debug, Clone)]
-pub struct OpenAiEmbedder {
-    url: String,
-    model: String,
-    api_key: String,
-    dims: usize,
-    identity: String,
-}
-
-impl OpenAiEmbedder {
-    pub fn new(url: String, model: String, api_key: String, dims: usize) -> Self {
-        let identity = format!("openai:{model}:{dims}");
-        Self {
-            url,
-            model,
-            api_key,
-            dims: dims.max(1),
-            identity,
-        }
-    }
-}
-
-impl Embedder for OpenAiEmbedder {
-    fn identity(&self) -> &str {
-        &self.identity
-    }
-
-    fn dims(&self) -> usize {
-        self.dims
-    }
-
-    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
-        let auth = format!("Bearer {}", self.api_key);
-        let payload = JsonValue::object(vec![
-            ("model", JsonValue::Str(self.model.clone())),
-            ("input", JsonValue::Str(text.to_string())),
-        ])
-        .to_json_string();
-        let out = curl_request(
-            "POST",
-            &self.url,
-            &[
-                ("Authorization", auth.as_str()),
-                ("Content-Type", "application/json"),
-            ],
-            Some(payload.as_bytes()),
-            false,
-            Duration::from_secs(30),
-            16 * 1024 * 1024,
-        )
-        .map_err(|e| format!("OpenAI embedder curl error: {e}"))?;
-
-        if out.timed_out || out.exit_code != 0 {
-            return Err(format!(
-                "OpenAI embedder request failed (exit={}, timed_out={})",
-                out.exit_code, out.timed_out
-            ));
-        }
-        let body_str = std::str::from_utf8(&out.stdout)
-            .map_err(|e| format!("OpenAI embedder non-UTF8 response: {e}"))?;
-        let json = JsonValue::parse(body_str)
-            .map_err(|e| format!("OpenAI embedder JSON parse error: {e}"))?;
-        let arr = json
-            .get("data")
-            .and_then(JsonValue::as_array)
-            .and_then(|d| d.first())
-            .and_then(|item| item.get("embedding"))
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| "OpenAI embedder response missing data[0].embedding".to_string())?;
-        let mut vec = Vec::with_capacity(arr.len());
-        for item in arr {
-            let f = item
-                .as_f64()
-                .ok_or_else(|| "OpenAI embedding element is not numeric".to_string())?;
-            vec.push(f as f32);
-        }
-        Ok(l2_normalize(&vec))
-    }
-}
-
-fn read_http_response<R: Read>(reader: &mut R, max_body: usize) -> Result<(u16, Vec<u8>), String> {
-    let mut br = BufReader::new(reader);
-    let mut status_line = String::new();
-    br.read_line(&mut status_line)
-        .map_err(|e| format!("failed reading HTTP status line: {e}"))?;
-    let mut parts = status_line.split_whitespace();
-    let _proto = parts
-        .next()
-        .ok_or_else(|| "empty HTTP response".to_string())?;
-    let status: u16 = parts
-        .next()
-        .ok_or_else(|| "missing HTTP status code".to_string())?
-        .parse()
-        .map_err(|_| "invalid HTTP status code".to_string())?;
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    loop {
-        let mut line = String::new();
-        let n = br
-            .read_line(&mut line)
-            .map_err(|e| format!("failed reading HTTP headers: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                if let Ok(cl) = v.trim().parse::<usize>() {
-                    content_length = Some(cl);
-                }
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-
-    let body = if chunked {
-        let mut out = Vec::new();
-        loop {
-            let mut size_line = String::new();
-            br.read_line(&mut size_line)
-                .map_err(|e| format!("failed reading chunk size: {e}"))?;
-            let hex_part = size_line
-                .split_once(';')
-                .map_or(size_line.trim(), |(h, _)| h.trim());
-            let sz = usize::from_str_radix(hex_part, 16)
-                .map_err(|_| "invalid chunked hex size".to_string())?;
-            if sz == 0 {
-                break;
-            }
-            if out.len().saturating_add(sz) > max_body {
-                return Err("HTTP chunked response exceeded max_body".to_string());
-            }
-            let start = out.len();
-            out.resize(start + sz, 0u8);
-            br.read_exact(&mut out[start..])
-                .map_err(|e| format!("truncated chunk data: {e}"))?;
-            let mut crlf = String::new();
-            let _ = br.read_line(&mut crlf);
-        }
-        out
-    } else if let Some(cl) = content_length {
-        if cl > max_body {
-            return Err("HTTP response exceeded max_body".to_string());
-        }
-        let mut out = vec![0u8; cl];
-        br.read_exact(&mut out)
-            .map_err(|e| format!("truncated HTTP body: {e}"))?;
-        out
-    } else {
-        let mut out = Vec::new();
-        br.take((max_body + 1) as u64)
-            .read_to_end(&mut out)
-            .map_err(|e| format!("failed reading HTTP body: {e}"))?;
-        if out.len() > max_body {
-            return Err("HTTP response exceeded max_body".to_string());
-        }
-        out
-    };
-
-    Ok((status, body))
 }
 
 // ============================================================================
@@ -1012,20 +720,6 @@ fn build_embedder_inner(cfg: &MnemaConfig, readonly: bool) -> Arc<dyn Embedder> 
         }
     }
 
-    // Try Tier 3 (Ollama loopback)
-    if tier == "ollama" || (tier == "auto" && cfg.ollama_url.is_some()) {
-        if let Some(ref url) = cfg.ollama_url {
-            let model = cfg
-                .ollama_model
-                .clone()
-                .unwrap_or_else(|| "nomic-embed-text".to_string());
-            if let Ok(emb) = OllamaEmbedder::new(url, model, DEFAULT_LEXICAL_DIMS) {
-                let primary = wrap_primary(Arc::new(emb));
-                return Arc::new(FallbackEmbedder::with_lexical_fallback(primary));
-            }
-        }
-    }
-
     // Default Tier 0: always-available offline LexicalHashEmbedder.
     wrap_primary(Arc::new(LexicalHashEmbedder::new()))
 }
@@ -1061,9 +755,7 @@ mod tests {
     use super::*;
     use crate::transformer::{ModelArch, QuantType};
     use crate::vec_index::cosine_similarity;
-    use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::thread;
 
     #[test]
     fn lexical_hash_embedder_is_deterministic_and_semantically_ordered() {
@@ -1112,41 +804,6 @@ mod tests {
         assert_eq!(emb.dims(), 32);
         let v = emb.embed("rust memory search").unwrap();
         assert_eq!(v.len(), 32);
-    }
-
-    #[test]
-    fn ollama_enforces_loopback_ssrf_and_parses_http_response() {
-        // Non-loopback and metadata IPs MUST be blocked.
-        assert!(OllamaEmbedder::new("http://169.254.169.254/latest", "m".into(), 4).is_err());
-        assert!(OllamaEmbedder::new("http://10.0.0.1:11434/api/embed", "m".into(), 4).is_err());
-        assert!(
-            OllamaEmbedder::new("http://93.184.216.34:11434/api/embed", "m".into(), 4).is_err()
-        );
-
-        // Mock local loopback HTTP Ollama server.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let body = r#"{"embeddings":[[3.0,4.0,0.0,0.0]]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-
-        let url = format!("http://127.0.0.1:{}/api/embed", addr.port());
-        let emb = OllamaEmbedder::new(&url, "nomic".into(), 4).unwrap();
-        let v = emb.embed("hello").unwrap();
-        handle.join().unwrap();
-
-        assert_eq!(v.len(), 4);
-        assert!((v[0] - 0.6).abs() < 1e-5);
-        assert!((v[1] - 0.8).abs() < 1e-5);
     }
 
     struct FlakyEmbedder {

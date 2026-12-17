@@ -98,20 +98,20 @@ pub fn default_scan_roots_with_repo(active_repo: Option<&Path>) -> Vec<PathBuf> 
     roots
 }
 
-struct DiscoveredEntry {
-    source_store: String,
-    project: String,
-    canonical_ref: String,
-    authoritative_tool: String,
-    title: String,
-    raw_content: String,
-    tags: Vec<String>,
-    mtime_ns: u64,
-    size: u64,
-    sha256: String,
+pub(crate) struct DiscoveredEntry {
+    pub source_store: String,
+    pub project: String,
+    pub canonical_ref: String,
+    pub authoritative_tool: String,
+    pub title: String,
+    pub raw_content: String,
+    pub tags: Vec<String>,
+    pub mtime_ns: u64,
+    pub size: u64,
+    pub sha256: String,
 }
 
-fn has_any_sibling_store(dir: &Path) -> bool {
+pub(crate) fn has_any_sibling_store(dir: &Path) -> bool {
     dir.join(".swarmnotes").is_dir()
         || dir.join(".libellus").is_dir()
         || dir.join(".wikifier").is_dir()
@@ -153,7 +153,7 @@ fn expand_project_roots(scan_roots: &[PathBuf]) -> Vec<PathBuf> {
     projects
 }
 
-fn project_slug(project_dir: &Path) -> String {
+pub(crate) fn project_slug(project_dir: &Path) -> String {
     let raw = project_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -236,7 +236,11 @@ fn read_text_bounded(path: &Path) -> Result<(String, u64, u64), String> {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let raw_text = String::from_utf8_lossy(&bytes);
+    let text = raw_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&raw_text)
+        .to_string();
     Ok((text, mtime_ns, size))
 }
 
@@ -249,7 +253,10 @@ fn rel_posix_path(base: &Path, path: &Path) -> String {
 
 fn extract_frontmatter_field(content: &str, key: &str) -> Option<String> {
     let trimmed = content.trim_start();
-    let rest = trimmed.strip_prefix("---")?.strip_prefix('\n')?;
+    let after_open = trimmed.strip_prefix("---")?;
+    let rest = after_open
+        .strip_prefix("\r\n")
+        .or_else(|| after_open.strip_prefix('\n'))?;
     for line in rest.lines() {
         if line.trim() == "---" {
             break;
@@ -270,6 +277,9 @@ fn extract_first_heading_or_fallback(content: &str, fallback: &str) -> String {
     if let Some(title) = extract_frontmatter_field(content, "title") {
         return title;
     }
+    if let Some(summary) = extract_frontmatter_field(content, "summary") {
+        return summary;
+    }
     for line in content.lines() {
         let t = line.trim();
         if let Some(h) = t.strip_prefix("# ") {
@@ -282,31 +292,39 @@ fn extract_first_heading_or_fallback(content: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
-fn scan_relatum(
-    project_dir: &Path,
+pub(crate) fn scan_relatum_dir(
+    base: &Path,
     project: &str,
     entries: &mut Vec<DiscoveredEntry>,
     files_seen: &mut usize,
     errors: &mut usize,
 ) {
-    let base = project_dir.join(".swarmnotes");
     if !base.is_dir() {
         return;
     }
     let mut files = Vec::new();
-    collect_files_recursive(&base, &["md"], 0, &mut files, errors);
+    collect_files_recursive(base, &["md"], 0, &mut files, errors);
     for path in files {
+        if path.parent().is_some_and(|p| p.join(".not-notes").exists()) {
+            continue;
+        }
         *files_seen += 1;
         let Ok((text, mtime_ns, size)) = read_text_bounded(&path) else {
             *errors += 1;
             continue;
         };
-        let rel = rel_posix_path(&base, &path);
+        let rel = rel_posix_path(base, &path);
         let id = extract_frontmatter_field(&text, "id")
             .unwrap_or_else(|| rel.strip_suffix(".md").unwrap_or(&rel).to_string());
         let title = extract_first_heading_or_fallback(&text, &id);
         let canonical_ref = format!("relatum:{project}:{id}");
         let sha256 = sha256_hex(text.as_bytes());
+        let mut tags = vec!["relatum".to_string(), project.to_string()];
+        if let Some(kind) = extract_frontmatter_field(&text, "kind") {
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&kind)) {
+                tags.push(kind);
+            }
+        }
         entries.push(DiscoveredEntry {
             source_store: "relatum".to_string(),
             project: project.to_string(),
@@ -314,7 +332,7 @@ fn scan_relatum(
             authoritative_tool: "relatum_get".to_string(),
             title,
             raw_content: text,
-            tags: vec!["relatum".to_string(), project.to_string()],
+            tags,
             mtime_ns,
             size,
             sha256,
@@ -322,26 +340,48 @@ fn scan_relatum(
     }
 }
 
-fn scan_libellus(
+fn scan_relatum(
     project_dir: &Path,
     project: &str,
     entries: &mut Vec<DiscoveredEntry>,
     files_seen: &mut usize,
     errors: &mut usize,
 ) {
-    let base = project_dir.join(".libellus");
+    scan_relatum_dir(
+        &project_dir.join(".swarmnotes"),
+        project,
+        entries,
+        files_seen,
+        errors,
+    );
+}
+
+pub(crate) fn scan_libellus_dir(
+    base: &Path,
+    project: &str,
+    entries: &mut Vec<DiscoveredEntry>,
+    files_seen: &mut usize,
+    errors: &mut usize,
+) {
     if !base.is_dir() {
         return;
     }
     let mut files = Vec::new();
-    collect_files_recursive(&base, &["md", "jsonl"], 0, &mut files, errors);
+    collect_files_recursive(base, &["md", "jsonl"], 0, &mut files, errors);
     for path in files {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.eq_ignore_ascii_case("ledger.jsonl")
+                || name.eq_ignore_ascii_case("outcomes.jsonl")
+            {
+                continue;
+            }
+        }
         *files_seen += 1;
         let Ok((text, mtime_ns, size)) = read_text_bounded(&path) else {
             *errors += 1;
             continue;
         };
-        let rel = rel_posix_path(&base, &path);
+        let rel = rel_posix_path(base, &path);
         let title = extract_first_heading_or_fallback(&text, &rel);
         let canonical_ref = format!("libellus:{project}:{rel}");
         let sha256 = sha256_hex(text.as_bytes());
@@ -360,7 +400,23 @@ fn scan_libellus(
     }
 }
 
-fn scan_wikifier(
+fn scan_libellus(
+    project_dir: &Path,
+    project: &str,
+    entries: &mut Vec<DiscoveredEntry>,
+    files_seen: &mut usize,
+    errors: &mut usize,
+) {
+    scan_libellus_dir(
+        &project_dir.join(".libellus"),
+        project,
+        entries,
+        files_seen,
+        errors,
+    );
+}
+
+pub(crate) fn scan_wikifier(
     project_dir: &Path,
     project: &str,
     entries: &mut Vec<DiscoveredEntry>,
@@ -422,26 +478,25 @@ fn scan_wikifier(
     }
 }
 
-fn scan_trammel(
-    project_dir: &Path,
+pub(crate) fn scan_trammel_dir(
+    base: &Path,
     project: &str,
     entries: &mut Vec<DiscoveredEntry>,
     files_seen: &mut usize,
     errors: &mut usize,
 ) {
-    let base = project_dir.join(".trammel");
     if !base.is_dir() {
         return;
     }
     let mut files = Vec::new();
-    collect_files_recursive(&base, &["json", "md"], 0, &mut files, errors);
+    collect_files_recursive(base, &["json", "md"], 0, &mut files, errors);
     for path in files {
         *files_seen += 1;
         let Ok((text, mtime_ns, size)) = read_text_bounded(&path) else {
             *errors += 1;
             continue;
         };
-        let rel = rel_posix_path(&base, &path);
+        let rel = rel_posix_path(base, &path);
         let plan_id = rel
             .strip_suffix(".json")
             .or_else(|| rel.strip_suffix(".md"))
@@ -477,26 +532,41 @@ fn scan_trammel(
     }
 }
 
-fn scan_adsertio(
+fn scan_trammel(
     project_dir: &Path,
     project: &str,
     entries: &mut Vec<DiscoveredEntry>,
     files_seen: &mut usize,
     errors: &mut usize,
 ) {
-    let base = project_dir.join(".adsertio");
+    scan_trammel_dir(
+        &project_dir.join(".trammel"),
+        project,
+        entries,
+        files_seen,
+        errors,
+    );
+}
+
+pub(crate) fn scan_adsertio_dir(
+    base: &Path,
+    project: &str,
+    entries: &mut Vec<DiscoveredEntry>,
+    files_seen: &mut usize,
+    errors: &mut usize,
+) {
     if !base.is_dir() {
         return;
     }
     let mut files = Vec::new();
-    collect_files_recursive(&base, &["json", "md"], 0, &mut files, errors);
+    collect_files_recursive(base, &["json", "md"], 0, &mut files, errors);
     for path in files {
         *files_seen += 1;
         let Ok((text, mtime_ns, size)) = read_text_bounded(&path) else {
             *errors += 1;
             continue;
         };
-        let rel = rel_posix_path(&base, &path);
+        let rel = rel_posix_path(base, &path);
         let claim_id = rel
             .strip_suffix(".json")
             .or_else(|| rel.strip_suffix(".md"))
@@ -533,7 +603,23 @@ fn scan_adsertio(
     }
 }
 
-fn scan_atlas(
+fn scan_adsertio(
+    project_dir: &Path,
+    project: &str,
+    entries: &mut Vec<DiscoveredEntry>,
+    files_seen: &mut usize,
+    errors: &mut usize,
+) {
+    scan_adsertio_dir(
+        &project_dir.join(".adsertio"),
+        project,
+        entries,
+        files_seen,
+        errors,
+    );
+}
+
+pub(crate) fn scan_atlas(
     project_dir: &Path,
     project: &str,
     entries: &mut Vec<DiscoveredEntry>,

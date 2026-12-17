@@ -15,7 +15,7 @@ use crate::docs::{
     doc_delete, doc_duplicates, doc_get, doc_list, doc_search, doc_similar, doc_upsert,
     export_obsidian_markdown, DocUpsertRequest,
 };
-use crate::dream::run_dream;
+use crate::dream::run_dream_with_min_age;
 use crate::embedder::{build_embedder, build_embedder_readonly};
 use crate::graph::{link_atlas, link_doc, link_memories, related_walk};
 use crate::mcp::{doc_to_json, run_mcp_binary, skill_to_json};
@@ -250,9 +250,15 @@ fn try_proxy_daemon(
     let local_store = MnemaStore::open_readonly(home).ok()?;
     let local_hash = local_store.store_identity_hash();
 
-    let token_header = std::env::var("MNEMA_TOKEN")
+    let token_header = std::env::var("MNEMA_ADMIN_TOKEN")
         .ok()
         .filter(|t| !t.trim().is_empty())
+        .or_else(|| {
+            std::env::var("MNEMA_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+        })
+        .or_else(|| crate::serve_auth::read_local_serve_token(home))
         .map(|t| format!("Bearer {}", t.trim()));
     let mut headers: Vec<(&str, &str)> = Vec::new();
     if let Some(ref auth) = token_header {
@@ -474,6 +480,7 @@ fn cmd_recall(
     };
     let mut query_parts: Vec<String> = Vec::new();
     let mut as_json = false;
+    let mut explicit_sources = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -493,6 +500,19 @@ fn cmd_recall(
                     .filter(|p| !p.is_empty())
                     .map(ToString::to_string)
                     .collect();
+                for src in &q.sources {
+                    let lc = src.to_ascii_lowercase();
+                    if !crate::mcp_validate::VALID_SOURCES.contains(&lc.as_str()) {
+                        return Err((
+                            2,
+                            format!(
+                                "invalid --sources '{src}' (expected one of {})",
+                                crate::mcp_validate::VALID_SOURCES.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                explicit_sources = !q.sources.is_empty();
             }
             "--project" => {
                 q.project = Some(next_arg(args, &mut i, "--project")?);
@@ -532,17 +552,15 @@ fn cmd_recall(
             }
             "--at" => {
                 let s = next_arg(args, &mut i, "--at")?;
-                q.at_ms = Some(
-                    s.parse::<i64>()
-                        .map_err(|_| (2, format!("invalid --at timestamp '{s}'")))?,
-                );
+                let ms =
+                    crate::mcp_validate::parse_timestamp_str(&s, "--at").map_err(|e| (2, e))?;
+                q.at_ms = Some(ms);
             }
             "--valid-at" => {
                 let s = next_arg(args, &mut i, "--valid-at")?;
-                q.valid_at_ms = Some(
-                    s.parse::<i64>()
-                        .map_err(|_| (2, format!("invalid --valid-at timestamp '{s}'")))?,
-                );
+                let ms = crate::mcp_validate::parse_timestamp_str(&s, "--valid-at")
+                    .map_err(|e| (2, e))?;
+                q.valid_at_ms = Some(ms);
             }
             "--diverse" => {
                 q.diverse = true;
@@ -596,20 +614,37 @@ fn cmd_recall(
     }
 
     q.query = query_parts.join(" ");
+    if q.query.trim().is_empty() {
+        return Err((2, "missing recall query (pass search terms)".to_string()));
+    }
     let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
     let mut search = SearchEngine::from_config_readonly(&cfg);
     search.reindex(&store.snapshot);
-    let hits = search.recall(&store.snapshot, &cfg, &q);
+    let outcome = search.recall_with_live(&store.snapshot, &cfg, &q, None, explicit_sources);
+    let hits = outcome.hits;
 
     if as_json {
         let eff = q.strategy.unwrap_or(cfg.default_strategy);
         let arr: Vec<JsonValue> = hits.iter().map(|h| h.to_json()).collect();
-        let val = JsonValue::object(vec![
+        let mut fields = vec![
             ("strategy", JsonValue::Str(eff.as_str().to_string())),
             ("count", JsonValue::Int(arr.len() as i64)),
             ("hits", JsonValue::Array(arr)),
-        ]);
-        Ok(format!("{}\n", val.to_json_pretty()))
+        ];
+        if hits.is_empty() {
+            if let Some(why) = outcome.why_empty {
+                fields.push(("why_empty", JsonValue::Str(why)));
+            }
+        }
+        let val = JsonValue::object(fields);
+        Ok(format!("{}\n", val.to_json_string()))
+    } else if hits.is_empty() {
+        Ok(format!(
+            "{}\n",
+            outcome
+                .why_empty
+                .unwrap_or_else(|| "No hits found.".to_string())
+        ))
     } else {
         let mut out = String::new();
         for (idx, hit) in hits.iter().enumerate() {
@@ -1588,6 +1623,7 @@ fn cmd_dream(
     let mut dry_run = true;
     let mut max_slices = 7usize;
     let mut resume_run_id: Option<String> = None;
+    let mut min_age_days_override: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1606,6 +1642,13 @@ fn cmd_dream(
                     .parse()
                     .map_err(|_| (2, format!("invalid --max-slices '{s}'")))?;
             }
+            "--min-age-days" => {
+                let s = next_arg(args, &mut i, "--min-age-days")?;
+                let d: u64 = s
+                    .parse()
+                    .map_err(|_| (2, format!("invalid --min-age-days '{s}'")))?;
+                min_age_days_override = Some(d);
+            }
             "--resume" => {
                 resume_run_id = Some(next_arg(args, &mut i, "--resume")?);
             }
@@ -1616,20 +1659,23 @@ fn cmd_dream(
 
     let cfg = load_cfg(home, project_cfg)?;
     let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
+    let min_age_days = min_age_days_override.unwrap_or(cfg.admin_policy.prune_min_age_days);
     // CLI is local admin (`is_mcp_call = false`).
-    let run = run_dream(
+    let run = run_dream_with_min_age(
         &mut store,
         &cfg,
         dry_run,
         max_slices,
         resume_run_id.as_deref(),
         false,
+        min_age_days,
     )
     .map_err(|e| (1, e.to_string()))?;
 
     let val = JsonValue::object(vec![
         ("run_id", JsonValue::Str(run.run_id)),
         ("dry_run", JsonValue::Bool(run.dry_run)),
+        ("min_age_days", JsonValue::Int(min_age_days as i64)),
         (
             "current_phase",
             JsonValue::Int(i64::from(run.current_phase)),
@@ -1644,6 +1690,10 @@ fn cmd_dream(
                 Some(v) => JsonValue::Int(v),
                 None => JsonValue::Null,
             },
+        ),
+        (
+            "pruned_ids",
+            JsonValue::Array(run.pruned_ids.into_iter().map(JsonValue::Str).collect()),
         ),
         (
             "notes",
@@ -1800,24 +1850,18 @@ fn cmd_backup(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
 }
 
 fn collect_tool_ledger() -> Vec<ToolLedgerEntry> {
-    let mut ledger = Vec::new();
-    for (bin, purpose) in [
-        ("curl", "optional remote OpenAI embedder transport"),
-        ("git", "optional repo discovery"),
-        ("ollama", "optional local Ollama embedder"),
-    ] {
-        let state = probe_binary(bin);
-        let detail = match state {
-            ToolLedgerState::Pass => format!("{bin} available on PATH ({purpose})"),
-            _ => format!("{bin} not installed ({purpose}; pure-std fallback active)"),
-        };
-        ledger.push(ToolLedgerEntry {
-            tool: bin.to_string(),
-            state,
-            detail,
-        });
-    }
-    ledger
+    let bin = "git";
+    let purpose = "optional repo discovery";
+    let state = probe_binary(bin);
+    let detail = match state {
+        ToolLedgerState::Pass => format!("{bin} available on PATH ({purpose})"),
+        _ => format!("{bin} not installed ({purpose}; pure-std fallback active)"),
+    };
+    vec![ToolLedgerEntry {
+        tool: bin.to_string(),
+        state,
+        detail,
+    }]
 }
 
 fn cmd_doctor(
@@ -2055,25 +2099,25 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, (i32
 }
 
 fn usage_text() -> &'static str {
-    "mnema — zero-dependency bitemporal semantic memory CLI\n\n\
+    "mnema -- zero-dependency bitemporal memory CLI (keyword and fuzzy-word recall)\n\n\
      USAGE:\n  \
        mnema [--home <dir>] [--project-config <toml>] <subcommand> [options]\n\n\
      SUBCOMMANDS:\n  \
        init               Initialize MNEMA_HOME with verbatim fail-closed mnema.toml\n  \
        remember           Store a new memory with optional atomic links\n  \
-       recall             Semantic, lexical, hybrid, fusion, and gated-fuzzy recall\n  \
-       search             BM25 lexical search over memories\n  \
+       recall             Keyword, vector, hybrid, fusion, and gated-fuzzy recall (reads sibling stores live)\n  \
+       search             BM25 keyword search over memories and sibling stores\n  \
        link               Create memory, document, or Atlas graph edges\n  \
        related            BFS neighborhood walk across memory/doc/graph edges\n  \
        forget             Deprecate memory (with optional permanent NFKC tombstone)\n  \
        supersede          Atomically supersede an older memory with a newer one\n  \
        contradictions     List or undo contradiction edges\n  \
-       conflicts          P3 read-only same-room conflict candidate cosine scan\n  \
+       conflicts          Read-only same-room conflict candidate cosine scan\n  \
        room               Manage rooms, segments, summaries, and consolidation\n  \
        doc                Manage hierarchical documents and Obsidian export\n  \
        skill              Manage personal skills, drafts, approval, and revert\n  \
-       capture            Manage P4 quarantined raw capture queue\n  \
-       dream              Run or resume the sliced 7-phase Dream Cycle\n  \
+       capture            Manage quarantined raw capture queue\n  \
+       dream              Run or resume the sliced 7-phase Dream Cycle (--min-age-days N)\n  \
        tandem-sync        Read-only sync of Mem-Harness sibling stores\n  \
        export --full      Export full store to NDJSON\n  \
        import --full      Import full store from NDJSON\n  \

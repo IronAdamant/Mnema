@@ -11,10 +11,10 @@ Mnema gives your AI assistants durable, searchable memory that stays strictly fa
 Think of Mnema like a **bound engineering lab notebook paired with a librarian who never alters a page**:
 
 - **Writes down exactly what you meant (verbatim safety):** By default, Mnema never silently deduplicates, rewrites, or auto-links memories behind your back. When an older rule is replaced, the replacement is explicit and the full history stays intact.
-- **Finds what you meant, even when you misspell it:** Search by meaning (semantic vectors), exact keywords, or a blend of both. If you mistype a cryptic legacy module name like `CBACT40C` instead of `CBACT04C`, gated fuzzy rescue still surfaces the right note without muddying normal searches.
-- **Remembers *when* a fact was true (bitemporal history):** Ask "what did we know last Tuesday?" or "what policy applied in Q1?" and Mnema answers honestly from its time-stamped ledger instead of pretending the latest edit was always true.
-- **Never lets a banned mistake creep back in:** When you reject a wrong value or retired pattern with a tombstone, Mnema blocks it permanently -- even if someone tries to re-enter it with sneaky formatting or invisible characters, and even after automated cleanup runs.
-- **Searches across your other tools without touching them:** Inside the IronAdamant suite, Mnema reads notes, findings, and architecture graphs from sibling tools (Relatum, Libellus, Wikifier, Trammel, Adsertio, Atlas) in one unified search while guaranteeing zero writes to any of their files.
+- **Finds what you meant, even when you misspell it:** Keyword and fuzzy-word recall (built on a zero-dependency hashed bag-of-words projector, field-weighted BM25, and gated fuzzy rescue). If you mistype a cryptic legacy module name like `CBACT40C` instead of `CBACT04C`, gated fuzzy rescue still surfaces the right note without muddying normal searches.
+- **Remembers *when* a fact was true (bitemporal history):** Ask "what did we know last Tuesday?" or "what policy applied in Q1?" and Mnema answers honestly from its time-stamped ledger instead of pretending the latest edit was always true. Updating memory content supersedes the old record instead of overwriting it.
+- **Never lets a banned mistake creep back in:** When you reject a wrong value or retired pattern with a tombstone, Mnema blocks it permanently -- even if someone adds a trailing full stop, sneaky formatting, or invisible characters, and even after automated cleanup runs.
+- **Reads your other tools live without touching them:** Inside the IronAdamant suite, `mnema recall` reads notes, rules, findings, and architecture graphs from sibling tools (Relatum, Libellus, Wikifier, Trammel, Adsertio, Atlas) on demand with zero prior sync step while guaranteeing zero writes to any of their files. When a recall returns nothing, `why_empty` explains what was read and why nothing matched.
 - **Protects secrets and runs locally:** Embedded Velum redaction scrubs leaked keys before storage, every memory handed back to an AI is wrapped in prompt-injection fences, and the whole engine compiles to fast standalone binaries with zero external dependencies.
 
 ### Everyday Examples
@@ -31,7 +31,7 @@ Think of Mnema like a **bound engineering lab notebook paired with a librarian w
 
 ### Overview & Guarantees
 
-Mnema (`v0.1.0`, Schema v1) is a clean-room, zero-dependency, pure-`std` Rust bitemporal semantic memory engine shipping three binaries (`mnema`, `mnema-mcp`, `mnema-serve`) over one ACID local store.
+Mnema (`v0.1.1`, Schema v1) is a clean-room, zero-dependency, pure-`std` Rust bitemporal memory engine with keyword and fuzzy-word recall shipping three binaries (`mnema`, `mnema-mcp`, `mnema-serve`) over one ACID local store.
 
 - **Zero external dependencies:** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are all empty; `Cargo.lock` contains strictly `1` package (`mnema`).
 - **Memory-safe & portable:** `#![forbid(unsafe_code)]` across all four crate roots (`lib.rs`, `main.rs`, `mnema_mcp.rs`, `mnema_serve.rs`); Rust `1.83` (`edition = "2021"`). MIT licence.
@@ -41,16 +41,16 @@ Mnema (`v0.1.0`, Schema v1) is a clean-room, zero-dependency, pure-`std` Rust bi
 ### Architecture, Formats & Algorithms
 
 - **Fail-closed configuration (`src/config.rs`, Patches 1-6):** Global `mnema.toml` MUST explicitly declare `[write]` (`auto_link`, `dedup`, `content_edges`), `[import]` (`dedup_content`), and `[recall_boost]` (`salience`, `recency`) or loading fails closed. Verbatim defaults keep all silent write mutations `false` and recall boosts `0.0/0.0`. Project-local TOML overrides pass through `velum::toml::strip_untrusted_project_keys` (stripping all 16 security-sensitive keys) before deep-merge.
-- **4-tier embedder cascade (`src/embedder.rs`, `src/transformer.rs`):**
-  1. Pure-`std` `QuantizedTransformer` loading `.mllm` (`b"MLLM"` + SHA-256 footer) MiniLM (`Q8_0`) or Gemma (`Q4_0` with exact GGML signed-max block scaling) models; 8-wide unrolled matvec parallelised via `std::thread::scope` with bit-identical multi-threaded determinism.
-  2. `Model2VecEmbedder` (`.mvec` static token tables).
-  3. Built-in `LexicalHashEmbedder` (256-dim, zero model files required).
-  4. Optional loopback SSRF-validated `OllamaEmbedder` (`TcpStream`) or stdin-only `curl -K -` `OpenAiEmbedder`.
+- **3-tier offline embedder cascade (`src/embedder.rs`, `src/transformer.rs`):**
+  1. Built-in `LexicalHashEmbedder` (`lexical-hash-v1-256`, 256-dim hashed bag-of-words + character trigrams, zero model files required; default tier for keyword and fuzzy-word recall).
+  2. Optional local `Model2VecEmbedder` (`.mvec` static token tables, if supplied on disk).
+  3. Optional local pure-`std` `QuantizedTransformer` loading `.mllm` (`b"MLLM"` + SHA-256 footer) MiniLM (`Q8_0`) or Gemma (`Q4_0`) files, if supplied on disk.
+  - Zero network or remote model calls (no `curl`, OpenAI, or HTTP Ollama embedders).
   - Wrapped in `DimensionCheckEmbedder`, persistent CRC32C `CachedEmbedder` (`embed_cache.wal`), and `FallbackEmbedder` (never caches fallback vectors under primary keys).
-- **Vector & lexical retrieval (`src/vec_index.rs`, `src/fuzzy.rs`, `src/search.rs`):**
-  - `QVecIndex` (L2-normalised `i8` quantised vectors with 8-wide unrolled dot product and tombstone auto-compaction) with automatic promotion to deterministic `HnswIndex` (`M=16`, `M0=32`, `ef_construction=200`, SplitMix64 levels, exact `f32` rerank) at `hnsw_threshold` (`25000`), backed by `#mnema-keys\t<sha256>\t<rows>` sidecar verification (`vectors.keys`).
+- **Vector & lexical retrieval (`src/vec_index.rs`, `src/fuzzy.rs`, `src/search.rs`, `src/recall_live.rs`):**
+  - `QVecIndex` (L2-normalised `i8` quantised vectors with 8-wide unrolled dot product and tombstone auto-compaction) with automatic promotion to deterministic `HnswIndex` (`M=16`, `M0=32`, `ef_construction=200`, SplitMix64 levels, exact `f32` rerank) at `hnsw_threshold` (`25000`), backed by `#mnema-keys\t<sha256>\t<rows>` sidecar persistence verified and rebuilt on writable load (`vectors.keys`).
   - Field-weighted `Bm25Index` (title/room `2.0`, tags `1.5`, content `1.0`, CJK bigrams, phrase bonus) + gated fuzzy rescue (`TrigramIndex` with 10% selectivity guard at corpus `>= 30`, true `damerau_levenshtein`, monotonic `jaro_winkler`, 128-perm Mersenne-prime `MinHashLsh`).
-  - Four strategies: `vector` (default), `fusion`, `hybrid`, `bm25`; 256-entry pre-boost LRU `RecallCache`; Patch-6 post-cache continuous relevance-ratio scale-normalised salience/recency boosts; honest bitemporal `--at` (Option C) & `--valid-at`; min-max MMR `--diverse`; raw-cosine `--strict`; `--pack` budget; side-effect-free `--explain` and `--enrich`.
+  - Four strategies: `vector` (default), `fusion`, `hybrid`, `bm25`; 256-entry pre-boost LRU `RecallCache`; stopword-aware relevance floor so unrelated queries return empty with a one-sentence `why_empty`; bitemporal `--at` & `--valid-at` (epoch ms or ISO-8601 UTC dates); exact-word `--strict`; min-max MMR `--diverse`; `--pack` budget; side-effect-free `--explain` and `--enrich`; on-demand read-only live sibling store reading with zero prior sync step.
 - **Production safety features (`P1-P5`, `src/memory.rs`, `src/rooms.rs`, `src/dream.rs`, `src/docs.rs`, `src/skills.rs`, `src/capture.rs`):**
   - **P1 Atomic links:** `links: [{target, edge_type}]` validated pre-commit (prefix resolution, self-loop refusal, `caller_valid_until_set` preservation) in a single WAL transaction.
   - **P2 Skill lifecycle:** `SKILL.md` frontmatter linting, deterministic SHA-256 `package_hash`, isolated `content_type = "skill"` mirroring, draft proposal (`skill_propose`), append-only `skill_ledger`, and admin-gated `approve`/`revert` maintaining a single `is_current` version.
@@ -104,19 +104,20 @@ When `MNEMA_SERVER_URL` is set, the CLI verifies the daemon's `GET /store` `iden
 
 ### MCP Server (`mnema-mcp`)
 
-Run `mnema-mcp [--home <dir>] [--project-config <toml>] [--read-only]` (or `mnema mcp`). Exposes **42 non-overlapping tools** and **4 resources** over newline-delimited JSON-RPC 2.0 (`MAX_LINE_BYTES = 4 MiB`), wrapping all read outputs in `<stored-data>` prompt-injection fences.
+Run `mnema-mcp [--home <dir>] [--project-config <toml>] [--read-only]` (or `mnema mcp`; `--home ~/.mnema` expands `~`). Exposes **38 primary tools** across 8 groups (`core`, `edit`, `audit`, `rooms`, `docs`, `skills`, `graph`, `maintenance`) plus **4 off-by-default aliases** (`aliases`: `mnema_search`, `mnema_room_recall`, `mnema_room_search`, `mnema_room_memories` folded into `mnema_recall` and `mnema_list`) and **4 resources** over newline-delimited JSON-RPC 2.0 (`MAX_LINE_BYTES = 4 MiB`), wrapping all read outputs in `<stored-data>` prompt-injection fences.
 
-#### Core & Tandem Memory Tools (15)
+Control exposed groups with `MNEMA_TOOLS` (allowlist; `core` is always on) and `MNEMA_DISABLE` (denylist; `core` cannot be disabled). An unknown group or tool name exits with code `2` and a single-line error. Responses emit lean compact JSON with per-hit (600 chars) and total (12,000 chars) caps; writes return compact IDs and default to `author_type: "agent"`, `trust_tier: "observed"`.
+
+#### Core & Tandem Memory Tools (14 primary; `mnema_search` in off-by-default `aliases`)
 
 | Tool | Access | Purpose | Key Parameters |
 | --- | --- | --- | --- |
-| `mnema_remember` | Write | Store bitemporal memory with optional atomic P1 links | `content`, `room?`, `tags?`, `metadata?`, `memory_type?`, `importance?`, `pinned?`, `author?`, `author_type?`, `source?`, `source_type?`, `trust_tier?`, `valid_from_ms?`, `valid_until_ms?`, `external_ref?`, `links?`, `session_id?` |
-| `mnema_recall` | Read | Multi-source semantic/lexical/hybrid/fusion/fuzzy recall (dynamic default strategy) | `query`, `strategy?`, `sources?`, `project?`, `room?`, `tags?`, `limit?`, `fuzzy?`, `strict?`, `strict_floor?`, `at?`, `valid_at?`, `pack?`, `diverse?`, `salience?`, `recency?`, `graph_rerank?`, `exclude_ids?`, `explain?`, `enrich?`, `session_id?` |
-| `mnema_search` | Read | Lexical BM25 (+ optional gated fuzzy) memory search | `query`, `room?`, `tags?`, `limit?`, `fuzzy?` |
+| `mnema_remember` | Write | Store bitemporal memory with optional atomic links (returns compact ID; agent default `agent`/`observed`) | `content`, `room?`, `tags?`, `metadata?`, `memory_type?`, `importance?`, `pinned?`, `author?`, `author_type?`, `source?`, `source_type?`, `trust_tier?`, `valid_from_ms?`, `valid_until_ms?`, `external_ref?`, `links?`, `session_id?` |
+| `mnema_recall` | Read | Multi-source keyword and fuzzy-word recall (reads sibling stores live with zero sync step; `why_empty` on empty) | `query`, `strategy?`, `sources?`, `project?`, `room?`, `tags?`, `limit?`, `fuzzy?`, `strict?`, `strict_floor?`, `at?`, `valid_at?`, `pack?`, `diverse?`, `salience?`, `recency?`, `graph_rerank?`, `exclude_ids?`, `explain?`, `enrich?`, `session_id?` |
 | `mnema_tandem_sync` | Write | Read-only incremental SHA-256 sync of Mem-Harness sibling stores into `federated_refs` | `roots?` |
-| `mnema_list` | Read | List memories filtered by room, tag, and deprecation status | `room?`, `tag?`, `include_deprecated?`, `limit?` |
+| `mnema_list` | Read | List memories filtered by room, tag, deprecation status, and optional room segments | `room?`, `tag?`, `include_deprecated?`, `include_segments?`, `limit?` |
 | `mnema_get` | Read | Fetch a single memory by exact ID or unique prefix | `id` |
-| `mnema_update` | Write | Update memory fields (re-checks privacy and tombstones) | `id`, `content?`, `tags?`, `metadata?`, `room?`, `memory_type?`, `importance?`, `pinned?`, `valid_from_ms?`, `valid_until_ms?`, `actor?` |
+| `mnema_update` | Write | Supersede content (preserving history) or update metadata fields | `id`, `content?`, `tags?`, `metadata?`, `room?`, `memory_type?`, `importance?`, `pinned?`, `valid_from_ms?`, `valid_until_ms?`, `actor?` |
 | `mnema_forget` | Write (Destructive) | Deprecate memory (+ optional NFKC tombstone; bulk `ids` admin-gated) | `id?`, `ids?`, `tombstone?`, `reason?`, `actor?` |
 | `mnema_tombstone_manage` | Write (Destructive) | List, add, or remove permanent NFKC rejected-value tombstones | `action` (`list`/`add`/`remove`), `value?`, `reason?`, `actor?` |
 | `mnema_supersede` | Write | Atomically supersede an older memory preserving `caller_valid_until_set` | `new_id`, `old_id`, `reason?` |
@@ -199,16 +200,16 @@ MCP client configuration:
 
 - **`mnema-serve` (`127.0.0.1:4190` default):**
   - Routes: `GET /health`, `GET /store`, `GET /stats`, `POST /remember`, `POST /recall`, `POST /link`, `GET /related`, `GET /memories`, `GET /rooms`, `POST /tandem/sync`, `POST /dream`, `GET /export`.
-  - Security: loopback `HostGuard`, CORS disabled by default, dual-level SHA-256 Bearer auth (`admin_token_sha256` / `readonly_token_sha256`), pre-lock startup embedder warmup, and 2-permit `EmbedGate` semaphore returning `429 Too Many Requests` under burst overload without holding the store mutex during embedding.
+  - Security: mandatory Bearer auth on every route (no unauthenticated endpoints). Non-loopback binds are refused without an owner-supplied token (`MNEMA_ADMIN_TOKEN` / `[auth].admin_token_sha256`). On Unix loopback first start, generates a 32-byte `/dev/urandom` token at `<MNEMA_HOME>/serve.token` (`0600`); on Windows without a supplied token, refuses to start with a one-line instruction. Cross-site requests are refused via `Host`, `Origin`, `Sec-Fetch-Site`, and mandatory `Content-Type: application/json` for writes. Pre-lock embedder warmup and 2-permit `EmbedGate` returning `429 Too Many Requests` under burst overload.
 - **`mnema view` (`127.0.0.1:4191` default):**
   - Strictly read-only: uses `MnemaStore::open_readonly` (zero writes, zero `store.lock`, zero embedder loading; works on `0o555` directories), accepts only `GET` and `HEAD`.
   - Security: 64-hex cryptographic launch token exchanged at `/auth?token=...` for an `HttpOnly; SameSite=Strict; Path=/` cookie verified via `ct_eq`, loopback `HostGuard`, fresh per-request CSP nonce (`script-src 'nonce-...'`), and pure DOM `createElement` / `textContent` rendering (zero `innerHTML`).
 
 ### Inside IronAdamant / Mem-Harness (Backend #12 -- Zero Overlap)
 
-Mnema is **Mem-Harness Backend #12** (cross-project bitemporal semantic memory, rooms, documents, personal skills, and federated read-only tandem recall):
+Mnema is **Mem-Harness Backend #12** (cross-project bitemporal memory with keyword and fuzzy-word recall, rooms, documents, personal skills, and live read-only tandem recall):
 
-- **What Mnema owns:** `~/.mnema` persistent semantic memory, bitemporal history, permanent NFKC tombstones, rooms, hierarchical docs, personal `SKILL.md` lifecycle, P4 capture inbox, and read-only tandem indexing into `federated_refs`.
+- **What Mnema owns:** `~/.mnema` persistent memory, bitemporal history, permanent NFKC tombstones, rooms, hierarchical docs, personal `SKILL.md` lifecycle, quarantined capture inbox, and read-only tandem indexing into `federated_refs`.
 - **Zero-overlap guarantee:** Mnema NEVER mutates foreign Mem-Harness stores (`.swarmnotes`, `.libellus`, `.wikifier`, `.trammel`, `.adsertio`, `.atlas`) and NEVER duplicates single-repo symbol/AST analysis (`stele`, `wikifier`, `chisel`), task/ticket/plan state (`libellus`, `trammel`, `hub`), claim/evidence adjudication (`adsertio`, `probatio`), integrity seals (`sigillum`), or repo knowledge graphs (`atlas`). Tandem hits return authoritative `(source_store, canonical_ref, authoritative_tool)` pointers back to the owning tool.
 
 ### Install, Build, Lint & Test
@@ -222,7 +223,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Verified `v0.1.0` baseline: `119/119` tests passing (`96` unit + `8` adversarial real-corpus + `11` integration + `1` `velum_copy` SHA-256 stamp + `3` zero-dependency checks), `0` clippy warnings, `Cargo.lock == 1` package.
+Hermetic pure-std test suite (no machine-specific paths), `0` clippy warnings on Windows and Linux targets, `Cargo.lock == 1` package.
 
 ### Credits & Inspiration
 

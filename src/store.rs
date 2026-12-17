@@ -114,10 +114,16 @@ impl MnemaStore {
     /// Open (or create) a read-write `MnemaStore` in `home_dir`, acquiring `store.lock`,
     /// loading `state.snap`, and replaying/recovering `state.wal`.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
+        Self::open_with_role(home_dir, "mnema")
+    }
+
+    /// Open (or create) a read-write `MnemaStore` in `home_dir`, tagging `store.lock` with
+    /// `role` (e.g. `"mnema-serve"`) so contending callers see which process holds the lock.
+    pub fn open_with_role(home_dir: &Path, role: &str) -> Result<Self, String> {
         fs::create_dir_all(home_dir)
             .map_err(|e| format!("failed to create store dir '{}': {e}", home_dir.display()))?;
 
-        let lock = acquire_lock(home_dir)?;
+        let lock = acquire_lock_transient_retry(home_dir, role)?;
 
         let snap_path = home_dir.join("state.snap");
         let wal_path = home_dir.join("state.wal");
@@ -652,19 +658,35 @@ impl MnemaStore {
 // Advisory Lockfile with Stale PID Detection & Zero-Window Rename Handoff
 // ============================================================================
 
-fn acquire_lock_with_retry(
-    home_dir: &Path,
-    wait: std::time::Duration,
-) -> Result<LockGuard, String> {
+fn is_transient_fs_os_error(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn is_retryable_lock_error(err: &str) -> bool {
+    err.contains("locked by")
+        || err.contains("concurrent lock handoff lost")
+        || err.contains("transient store.lock contention")
+        || err.contains("os error 5")
+        || err.contains("os error 32")
+        || err.contains("os error 33")
+}
+
+fn is_transient_only_lock_error(err: &str) -> bool {
+    err.contains("transient store.lock contention")
+        || err.contains("os error 5")
+        || err.contains("os error 32")
+        || err.contains("os error 33")
+}
+
+fn acquire_lock_transient_retry(home_dir: &Path, role: &str) -> Result<LockGuard, String> {
     let start = std::time::Instant::now();
+    let wait = std::time::Duration::from_millis(500);
     let mut pause = std::time::Duration::from_millis(2);
     loop {
-        match acquire_lock(home_dir) {
+        match acquire_lock_with_role(home_dir, role) {
             Ok(g) => return Ok(g),
             Err(e) => {
-                let retryable =
-                    e.contains("locked by") || e.contains("concurrent lock handoff lost");
-                if !retryable || start.elapsed() >= wait {
+                if !is_transient_only_lock_error(&e) || start.elapsed() >= wait {
                     return Err(e);
                 }
                 std::thread::sleep(pause);
@@ -674,10 +696,52 @@ fn acquire_lock_with_retry(
     }
 }
 
-fn acquire_lock(home_dir: &Path) -> Result<LockGuard, String> {
+fn acquire_lock_with_retry(
+    home_dir: &Path,
+    wait: std::time::Duration,
+) -> Result<LockGuard, String> {
+    let start = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(2);
+    loop {
+        match acquire_lock_with_role(home_dir, "mnema") {
+            Ok(g) => return Ok(g),
+            Err(e) => {
+                if !is_retryable_lock_error(&e) || start.elapsed() >= wait {
+                    return Err(e);
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+fn format_lock_held_error(home_dir: &Path, existing: &str) -> String {
+    let existing_pid = parse_lock_pid(existing);
+    let role = parse_lock_role(existing);
+    if role.as_deref() == Some("mnema-serve") {
+        let holder = existing_pid
+            .map(|p| format!("PID {p}"))
+            .unwrap_or_else(|| "unknown PID".to_string());
+        format!(
+            "store '{}' is locked by mnema-serve ({holder}); stop mnema-serve or proxy via MNEMA_SERVER_URL",
+            home_dir.display()
+        )
+    } else {
+        let holder = existing_pid
+            .map(|p| format!("PID {p}"))
+            .unwrap_or_else(|| "another process".to_string());
+        format!(
+            "store '{}' is locked by active {holder}",
+            home_dir.display()
+        )
+    }
+}
+
+fn acquire_lock_with_role(home_dir: &Path, role: &str) -> Result<LockGuard, String> {
     let lock_path = home_dir.join("store.lock");
     let pid = std::process::id();
-    let owner_token = format!("{pid}\n{}\n{}\n", now_ms(), random_hex(16));
+    let owner_token = format!("{pid}\n{}\n{}\n{role}\n", now_ms(), random_hex(16));
 
     // Fast path: atomic exclusive creation.
     if let Some(_held) = try_create_new_lock(&lock_path, &owner_token)? {
@@ -693,6 +757,9 @@ fn acquire_lock(home_dir: &Path) -> Result<LockGuard, String> {
     let existing = fs::read_to_string(&lock_path).unwrap_or_default();
     let existing_pid = parse_lock_pid(&existing);
     if existing_pid == Some(pid) {
+        if parse_lock_role(&existing).as_deref() == Some("mnema-serve") {
+            return Err(format_lock_held_error(home_dir, &existing));
+        }
         return Err(format!(
             "store '{}' is already locked by current process (PID {pid})",
             home_dir.display()
@@ -718,17 +785,8 @@ fn acquire_lock(home_dir: &Path) -> Result<LockGuard, String> {
                     _file: Some(f),
                 })
             }
-            Err(e)
-                if e.kind() == io::ErrorKind::PermissionDenied
-                    || matches!(e.raw_os_error(), Some(32 | 33)) =>
-            {
-                let holder = existing_pid
-                    .map(|p| format!("PID {p}"))
-                    .unwrap_or_else(|| "another process".to_string());
-                Err(format!(
-                    "store '{}' is locked by active {holder}",
-                    home_dir.display()
-                ))
+            Err(e) if is_transient_fs_os_error(&e) => {
+                Err(format_lock_held_error(home_dir, &existing))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if let Some(held) = try_create_new_lock(&lock_path, &owner_token)? {
@@ -748,10 +806,7 @@ fn acquire_lock(home_dir: &Path) -> Result<LockGuard, String> {
     {
         if let Some(other_pid) = existing_pid {
             if is_pid_alive(other_pid) {
-                return Err(format!(
-                    "store '{}' is locked by active PID {other_pid}",
-                    home_dir.display()
-                ));
+                return Err(format_lock_held_error(home_dir, &existing));
             }
         }
 
@@ -759,7 +814,7 @@ fn acquire_lock(home_dir: &Path) -> Result<LockGuard, String> {
         // never disappears between unlink and recreate.
         let tmp_lock = home_dir.join(format!("store.lock.{}.tmp", random_hex(8)));
         write_new_file_0600(&tmp_lock, owner_token.as_bytes())?;
-        if let Err(e) = fs::rename(&tmp_lock, &lock_path) {
+        if let Err(e) = rename_with_retry(&tmp_lock, &lock_path) {
             let _ = fs::remove_file(&tmp_lock);
             return Err(format!("failed atomic stale-lock handoff: {e}"));
         }
@@ -801,12 +856,39 @@ fn try_create_new_lock(lock_path: &Path, content: &str) -> Result<Option<File>, 
             Ok(Some(f))
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) if is_transient_fs_os_error(&e) => {
+            Err(format!("transient store.lock contention: {e}"))
+        }
         Err(e) => Err(format!("failed to create store.lock: {e}")),
     }
 }
 
 fn parse_lock_pid(content: &str) -> Option<u32> {
     content.lines().next()?.trim().parse::<u32>().ok()
+}
+
+fn parse_lock_role(content: &str) -> Option<String> {
+    content
+        .lines()
+        .nth(3)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut pause = std::time::Duration::from_millis(5);
+    for attempt in 0..8 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_fs_os_error(&e) && attempt < 7 => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    fs::rename(from, to)
 }
 
 #[cfg(not(windows))]
@@ -879,7 +961,7 @@ fn atomic_write_file(dir: &Path, target: &Path, data: &[u8]) -> Result<(), Strin
         .unwrap_or("state");
     let tmp = dir.join(format!("{name}.{}.tmp", random_hex(8)));
     write_new_file_0600(&tmp, data)?;
-    if let Err(e) = fs::rename(&tmp, target) {
+    if let Err(e) = rename_with_retry(&tmp, target) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to rename into '{}': {e}", target.display()));
     }
@@ -2285,6 +2367,10 @@ fn maintenance_run_to_json(r: &MaintenanceRun) -> JsonValue {
             "notes",
             JsonValue::Array(r.notes.iter().cloned().map(JsonValue::Str).collect()),
         ),
+        (
+            "pruned_ids",
+            JsonValue::Array(r.pruned_ids.iter().cloned().map(JsonValue::Str).collect()),
+        ),
     ])
 }
 
@@ -2309,6 +2395,7 @@ fn maintenance_run_from_json(v: &JsonValue) -> Result<MaintenanceRun, String> {
             .and_then(JsonValue::as_u64)
             .unwrap_or(0) as u32,
         notes: parse_str_vec(v.get("notes")),
+        pruned_ids: parse_str_vec(v.get("pruned_ids")),
     })
 }
 
@@ -2594,6 +2681,42 @@ mod tests {
             assert!(s1.snapshot.memories.contains_key("mem-2"));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_retry_matches_windows_os_errors_and_names_mnema_serve_pid() {
+        assert!(is_retryable_lock_error(
+            "transient store.lock contention: Access is denied. (os error 5)"
+        ));
+        assert!(is_retryable_lock_error(
+            "failed to create store.lock: The process cannot access the file (os error 32)"
+        ));
+        assert!(is_transient_only_lock_error(
+            "transient store.lock contention: os error 5"
+        ));
+        assert!(!is_transient_only_lock_error(
+            "store '/tmp/x' is locked by active PID 9999"
+        ));
+
+        let dir = std::env::temp_dir().join(format!("mnema-serve-lock-msg-{}", random_hex(8)));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let _serve = MnemaStore::open_with_role(&dir, "mnema-serve").expect("serve open");
+        let mut writer = MnemaStore::open_unlocked(&dir).expect("open unlocked");
+        let err = match writer.lock_for_write(std::time::Duration::from_millis(30)) {
+            Ok(_) => panic!("must fail while mnema-serve holds lock"),
+            Err(e) => e,
+        };
+        let my_pid = std::process::id().to_string();
+        assert!(
+            err.contains("mnema-serve"),
+            "error must name mnema-serve, got: {err}"
+        );
+        assert!(
+            err.contains(&my_pid),
+            "error must name holding PID {my_pid}, got: {err}"
+        );
+        drop(_serve);
         let _ = fs::remove_dir_all(&dir);
     }
 }

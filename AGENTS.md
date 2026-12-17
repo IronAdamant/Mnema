@@ -1,10 +1,10 @@
 # Mnema - Agent Guide
 
-Single-file reference for AI coding agents working in or integrating with `Mnema` (`v0.1.0`, Schema v1).
+Single-file reference for AI coding agents working in or integrating with `Mnema` (`v0.1.1`, Schema v1).
 
 ## Purpose & Suite Role
 
-Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-dependency semantic memory engine with quantised/HNSW vector search, pure-`std` Transformer inference, gated fuzzy rescue, hierarchical documents, personal skill lifecycle, and read-only Mem-Harness tandem recall.
+Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-dependency memory engine with keyword and fuzzy-word recall (built-in hashed bag-of-words default), quantised/HNSW vector search, gated fuzzy rescue, hierarchical documents, personal skill lifecycle, and live read-only Mem-Harness tandem recall (zero sync step required).
 
 - **Single-owner boundary:** Mnema owns `~/.mnema` (`MNEMA_HOME`), bitemporal memory records, rooms, permanent NFKC rejected-value tombstones, `memory_edges` / `memory_doc_edges` / `memory_graph_edges` (`atlas:<repo>::<node_id>`), hierarchical docs, isolated personal `SKILL.md` versions, P4 quarantined capture queue, 7-phase Dream Cycle, and read-only federated indexing (`federated_refs`).
 - **What Mnema MUST NOT duplicate or mutate:**
@@ -15,7 +15,7 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 ## Architecture & Module Map
 
 ### Binaries & Library Root (`src/`)
-- `src/lib.rs` - Library root (`#![forbid(unsafe_code)]`), exposes all 21 crate modules.
+- `src/lib.rs` - Library root (`#![forbid(unsafe_code)]`), exposes all 26 crate modules.
 - `src/main.rs` - `mnema` CLI binary entrypoint (`#![forbid(unsafe_code)]`).
 - `src/bin/mnema_mcp.rs` - `mnema-mcp` stdio JSON-RPC 2.0 MCP server binary (`#![forbid(unsafe_code)]`).
 - `src/bin/mnema_serve.rs` - `mnema-serve` warm HTTP daemon binary (`#![forbid(unsafe_code)]`).
@@ -29,9 +29,10 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 - `src/store.rs` - Crash-safe ACID `MnemaStore`: CRC32C `state.wal` (auto-compact at 256 frames / 4 MiB, torn trailing frame recovery), atomic `b"MNEM"` + CRC32C `state.snap`, `store.lock` (`create_new` + stale PID rename handoff), strict zero-write `open_readonly`, NDJSON export/import, `record_backup`, `backup_age_days`, `verify_wal_recovery`. (Room map always keyed by canonical `room.name`.)
 - `src/vec_index.rs` - `QVecIndex` (L2-normalised `i8`, 8-wide unrolled dot, tombstone auto-compaction at `total >= 128 && dead * 4 > total`), deterministic `HnswIndex` (`M=16`, `M0=32`, `ef_construction=200`, SplitMix64 levels, exact `f32` rerank), `VectorEngine`, `#mnema-keys\t<sha256>\t<rows>` sidecar persistence & integrity check.
 - `src/transformer.rs` - Pure-`std` `QuantizedTransformer` (`MiniLm` Q8_0 / `Gemma` Q4_0 with GGML signed-max scaling), WordPiece + SentencePiece Unigram/BPE tokeniser, 8-wide unrolled `std::thread::scope` matvec/matmul (bit-identical multi-thread determinism), LayerNorm, RMSNorm, RoPE, GELU, GeGLU, MHA/GQA, mean-pool L2, `.mllm` container (`b"MLLM"` + SHA-256 footer).
-- `src/embedder.rs` - 4-tier cascade (`LexicalHashEmbedder` 256d, `Model2VecEmbedder` `.mvec`, `TransformerEmbedder`, loopback SSRF-validated `OllamaEmbedder`, stdin-only `curl -K -` `OpenAiEmbedder`), `DimensionCheckEmbedder`, CRC32C `CachedEmbedder` (`embed_cache.wal`), `FallbackEmbedder`, `build_embedder` / `build_embedder_readonly`.
-- `src/fuzzy.rs` - `split_identifier`, `TrigramIndex` (10% selectivity guard at corpus `>= 30`), `damerau_levenshtein`, monotonic `jaro_winkler`, 128-perm Mersenne-prime (`2^61 - 1`) `MinHashLsh`, O(N) `HashSet`-backed `fuzzy_score_document`.
-- `src/search.rs` - Field-weighted `Bm25Index` (title/room 2.0, tags 1.5, content 1.0, CJK bigrams, phrase bonus), `SearchEngine` + 256-entry pre-boost LRU `RecallCache`, multi-source recall, bitemporal Option C `--at` / `--valid-at`, `Vector`/`Bm25`/`Hybrid`/`Fusion`, gated fuzzy rescue, Patch-6 continuous relevance-ratio scale-normalised salience/recency boosts, log graph rerank, min-max MMR `--diverse`, raw-cosine `--strict`, `--pack` budget, `--explain`/`--enrich`.
+- `src/embedder.rs` - 3-tier offline cascade (`LexicalHashEmbedder` 256d default, local `.mvec` `Model2VecEmbedder`, local `.mllm` `TransformerEmbedder`; zero network/curl/remote-model calls), `DimensionCheckEmbedder`, CRC32C `CachedEmbedder` (`embed_cache.wal`), `FallbackEmbedder`, `build_embedder` / `build_embedder_readonly`.
+- `src/fuzzy.rs` - `split_identifier`, `is_query_stopword`, `TrigramIndex` (10% selectivity guard at corpus `>= 30`), `damerau_levenshtein`, monotonic `jaro_winkler`, 128-perm Mersenne-prime (`2^61 - 1`) `MinHashLsh`, O(N) `HashSet`-backed `fuzzy_score_document`.
+- `src/search.rs` - Field-weighted `Bm25Index` (title/room 2.0, tags 1.5, content 1.0, CJK bigrams, phrase bonus), `SearchEngine` + 256-entry pre-boost LRU `RecallCache`, multi-source live recall (`recall_with_live`), stopword-aware relevance floor, single-sentence `why_empty`, bitemporal `--at` / `--valid-at`, `Vector`/`Bm25`/`Hybrid`/`Fusion`, gated fuzzy rescue, scale-normalised salience/recency boosts, log graph rerank, min-max MMR `--diverse`, exact-word `--strict`, `--pack` budget, `--explain`/`--enrich`, and `vectors.keys` sidecar verification.
+- `src/recall_live.rs` - On-demand, time-bounded, strictly read-only live reader for sibling Mem-Harness stores (`.swarmnotes`, `.libellus`, `.wikifier`, `.trammel`, `.adsertio`, `.atlas`, plus `SWARMNOTES_DIR`/`LIBELLUS_DIR`/`ADSERTIO_DIR`/`TRAMMEL_DB_PATH`).
 
 ### Domain & Operations (`src/`)
 - `src/memory.rs` - `remember` (privacy DFA, permanent NFKC tombstone `409 rejected_value`, global-only `[write_policy]`, verbatim `WriteSafety::VERBATIM` preserving duplicates & literal `^<uuid>` prose, P1 atomic links), `get_memory`, `list_memories`, `update_memory`, `forget_memory`, `forget_bulk` (MCP admin gate), `tombstone_{list,add,remove}`, `supersede_memory`, `promote_memory`, `list_contradictions`, `undo_contradiction`, P3 read-only `conflict_candidates`, `session_audit`, `provenance_report`, `timeline_query`.
@@ -44,11 +45,13 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 - `src/tandem.rs` - Strictly read-only federated Mem-Harness indexer (`sync_tandem`, `default_scan_roots`) scanning `relatum`, `libellus`, `wikifier` (including root `journal/**/*.md`, `file_health.md`, `library.md`, `pending_updates.md` when `.wikifier/` exists), `trammel`, `adsertio`, and `atlas` with incremental SHA-256 diffing, privacy redaction, and deleted-entry eviction.
 
 ### Surfaces & Tests (`src/`, `tests/`)
-- `src/mcp.rs` - `MnemaMcpServer` implementing `velum::mcp::McpHandler`: 42 tools, 4 resources (`mnema://stats`, `mnema://rooms`, `mnema://guide`, `mnema://health`), dynamic `tools/list` strategy default (P5), admin policy gates, `<stored-data>` fencing.
-- `src/server.rs` - `MnemaDaemon` (`mnema-serve`): 12 HTTP routes, loopback `HostGuard`, CORS off by default, dual-level SHA-256 Bearer auth, pre-lock embedder warmup, 2-permit `EmbedGate` (`429 Too Many Requests`), `GET /store` identity hash for CLI auto-proxy.
+- `src/mcp.rs` - `MnemaMcpServer` implementing `velum::mcp::McpHandler`: 38 primary tools across 8 groups + 4 off-by-default aliases, 4 resources (`mnema://stats`, `mnema://rooms`, `mnema://guide`, `mnema://health`), dynamic `tools/list` strategy default, admin policy gates, compact JSON with caps, `<stored-data>` fencing.
+- `src/mcp_groups.rs` - `MNEMA_TOOLS` / `MNEMA_DISABLE` tool-group filtering (`core` always on; unknown name exits 2 with a one-line error).
+- `src/mcp_validate.rs` & `src/mcp_format.rs` - Strict parameter validation (unknown params, ISO-8601/epoch timestamps, typed booleans) and lean compact JSON formatting (600-char per-hit / 12,000-char total caps).
+- `src/serve_auth.rs` & `src/server.rs` - `MnemaDaemon` (`mnema-serve`): 12 HTTP routes, mandatory Bearer auth on every route, non-loopback refusal without token, Unix `/dev/urandom` first-start token (`0600`) / Windows explicit-token requirement, `Host`/`Origin`/`Sec-Fetch-Site` CSRF guard, `application/json` write requirement, 2-permit `EmbedGate` (`429`), `GET /store` identity hash.
 - `src/viewer.rs` - `ViewerServer` (`mnema view`): strictly read-only (`open_readonly`, `GET`/`HEAD` only, zero `store.lock`), 64-hex launch token -> `HttpOnly; SameSite=Strict; Path=/` cookie, per-request CSP nonce, pure DOM `createElement`/`textContent` (zero `innerHTML`).
 - `src/cli.rs` - 27 CLI subcommands + `MNEMA_SERVER_URL` identity-checked auto-proxy + `doctor` / `ready --json` / `connect`.
-- `tests/` - `zero_deps.rs` (3), `velum_copy.rs` (1), `integration.rs` (11), `adversarial_samples.rs` (8).
+- `tests/` - `zero_deps.rs`, `velum_copy.rs`, `npm_versions.rs`, `integration.rs`, `adversarial_samples.rs` (hermetic), `round6_regressions.rs`.
 
 ## Hard Invariants
 
@@ -71,12 +74,16 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 ## CLI & MCP Summary
 
 - **CLI (27 subcommands):** `init`, `remember`, `recall`, `search`, `link`, `related`, `forget`, `supersede`, `contradictions`, `conflicts`, `room`, `doc`, `skill`, `capture`, `dream`, `tandem-sync`, `export`, `import`, `backup`, `doctor`, `ready`, `serve`, `view`, `mcp`, `connect`, `version`, `help`.
-- **MCP (`mnema-mcp`, 42 tools + 4 resources):**
-  - Core & Tandem (15): `mnema_remember`, `mnema_recall`, `mnema_search`, `mnema_tandem_sync`, `mnema_list`, `mnema_get`, `mnema_update`, `mnema_forget`, `mnema_tombstone_manage`, `mnema_supersede`, `mnema_contradictions`, `mnema_conflict_candidates`, `mnema_session_audit`, `mnema_provenance`, `mnema_timeline`.
-  - Rooms (9): `mnema_room_create`, `mnema_room_manage`, `mnema_room_link`, `mnema_room_recall`, `mnema_room_memories`, `mnema_room_search`, `mnema_room_summary`, `mnema_room_consolidate`, `mnema_tags`.
-  - Documents (6): `mnema_doc_upsert`, `mnema_doc_get`, `mnema_doc_list`, `mnema_doc_search`, `mnema_doc_similar`, `mnema_doc_delete`.
-  - Skills (5): `mnema_skill_search`, `mnema_skill_list`, `mnema_skill_show`, `mnema_skill_similar`, `mnema_skill_propose`.
-  - Graph, Capture & Hygiene (7): `mnema_link`, `mnema_related`, `mnema_graph_query`, `mnema_graph_edge`, `mnema_capture`, `mnema_dream`, `mnema_stats`.
+- **MCP (`mnema-mcp`, 38 primary tools in 8 groups + 4 off-by-default aliases + 4 resources):**
+  - `core` (5, always on): `mnema_recall`, `mnema_remember`, `mnema_list`, `mnema_get`, `mnema_stats`.
+  - `edit` (5): `mnema_update`, `mnema_forget`, `mnema_supersede`, `mnema_tombstone_manage`, `mnema_tandem_sync`.
+  - `audit` (5): `mnema_contradictions`, `mnema_conflict_candidates`, `mnema_session_audit`, `mnema_provenance`, `mnema_timeline`.
+  - `rooms` (6): `mnema_room_create`, `mnema_room_manage`, `mnema_room_link`, `mnema_room_summary`, `mnema_room_consolidate`, `mnema_tags`.
+  - `docs` (6): `mnema_doc_upsert`, `mnema_doc_get`, `mnema_doc_list`, `mnema_doc_search`, `mnema_doc_similar`, `mnema_doc_delete`.
+  - `skills` (5): `mnema_skill_search`, `mnema_skill_list`, `mnema_skill_show`, `mnema_skill_similar`, `mnema_skill_propose`.
+  - `graph` (4): `mnema_link`, `mnema_related`, `mnema_graph_query`, `mnema_graph_edge`.
+  - `maintenance` (2): `mnema_capture`, `mnema_dream`.
+  - `aliases` (4, off by default): `mnema_search`, `mnema_room_recall`, `mnema_room_search`, `mnema_room_memories`.
   - Resources (4): `mnema://stats`, `mnema://rooms`, `mnema://guide`, `mnema://health`.
 
 ## Build, Lint & Test Commands
@@ -88,7 +95,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Verified `v0.1.0` receipt: `119/119` tests green (`96` unit + `8` adversarial + `11` integration + `1` `velum_copy` + `3` `zero_deps`), `0` clippy warnings, `Cargo.lock == 1` package.
+Hermetic test suite green on Windows and Linux clippy checks, `0` clippy warnings, `Cargo.lock == 1` package.
 
 ## Gotchas & Safety Notes
 

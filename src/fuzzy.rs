@@ -550,14 +550,69 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+/// Common English function words ignored during relevance-floor and fuzzy scoring when
+/// the query also contains meaningful content words.
+pub fn is_query_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "has"
+            | "have"
+            | "how"
+            | "in"
+            | "is"
+            | "it"
+            | "its"
+            | "of"
+            | "on"
+            | "or"
+            | "that"
+            | "the"
+            | "their"
+            | "there"
+            | "this"
+            | "to"
+            | "was"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "why"
+            | "will"
+            | "with"
+    )
+}
+
 /// Calibrated fuzzy score in `[0.0, 1.0]` combining identifier-split tokens,
 /// length-gated Damerau-Levenshtein, Jaro-Winkler (`>= 0.84`), tag matching,
 /// and character 3-gram containment for half-remembered fragments.
 pub fn fuzzy_score_document(query: &str, doc_text: &str, doc_tags: &[String]) -> f64 {
-    let q_tokens = split_identifier(query);
-    if q_tokens.is_empty() {
+    let all_q_tokens = split_identifier(query);
+    if all_q_tokens.is_empty() {
         return 0.0;
     }
+    let meaningful: Vec<String> = all_q_tokens
+        .iter()
+        .filter(|t| !is_query_stopword(t.as_str()))
+        .cloned()
+        .collect();
+    let q_tokens = if meaningful.is_empty() {
+        all_q_tokens
+    } else {
+        meaningful
+    };
 
     // Deduplicate document & tag tokens in O(N) via HashSet (avoids O(N^2) Vec::contains on large docs).
     let mut doc_token_set: HashSet<String> = HashSet::new();

@@ -11,6 +11,10 @@ use crate::types::{now_ms, EdgeType, MaintenanceRun, MemoryRecord};
 use crate::velum::crypto::uuid_v7;
 use crate::velum::json::JsonValue;
 
+/// Default minimum age (in days) before Dream Phase 6 may hard-delete deprecated/expired memories.
+pub const DEFAULT_PRUNE_MIN_AGE_DAYS: u64 = 30;
+const MS_PER_DAY: i64 = 86_400_000;
+
 /// Positive reinforcement step for memory importance feedback.
 pub const FEEDBACK_POSITIVE_DELTA: f64 = 0.05;
 /// Asymmetric negative penalty step for memory importance feedback.
@@ -294,7 +298,12 @@ fn run_phase_5_room_segment_refresh(store: &MnemaStore, dry_run: bool) -> String
     )
 }
 
-fn run_phase_6_prune_stale(store: &mut MnemaStore, dry_run: bool, now: i64) -> String {
+fn run_phase_6_prune_stale(
+    store: &mut MnemaStore,
+    dry_run: bool,
+    now: i64,
+    min_age_days: u64,
+) -> (String, Vec<String>) {
     // Identify memories referenced by any live memory edge so we NEVER prune referenced memories.
     let live_ids: BTreeSet<String> = store
         .snapshot
@@ -314,24 +323,34 @@ fn run_phase_6_prune_stale(store: &mut MnemaStore, dry_run: bool, now: i64) -> S
         }
     }
 
+    let min_age_ms = (min_age_days as i64).saturating_mul(MS_PER_DAY);
     let mut prunable: Vec<String> = Vec::new();
+    let mut kept_young: usize = 0;
     for (id, mem) in &store.snapshot.memories {
         if mem.pinned || referenced_by_live.contains(id) {
             continue;
         }
-        let expired = mem.valid_until_ms.map(|u| u < now).unwrap_or(false);
-        let stale_deprecated = mem.deprecated;
-        let stale_expired = expired && mem.importance < 0.2 && mem.access_count == 0;
+        let dep_ts = mem.deprecated_at_ms.unwrap_or(mem.updated_at_ms);
+        let dep_old_enough = now.saturating_sub(dep_ts) >= min_age_ms;
+        let stale_deprecated = mem.deprecated && dep_old_enough;
+        let stale_expired = mem
+            .valid_until_ms
+            .is_some_and(|u| u < now && now.saturating_sub(u) >= min_age_ms)
+            && mem.importance < 0.2
+            && mem.access_count == 0;
         if stale_deprecated || stale_expired {
             prunable.push(id.clone());
+        } else if mem.deprecated {
+            kept_young += 1;
         }
     }
+    prunable.sort();
 
     // HARD INVARIANT: NEVER prune tombstones, timeline, or skill_ledger!
     let tombstone_count = store.snapshot.tombstones.len();
     let timeline_count = store.snapshot.timeline.len();
 
-    if !dry_run && !prunable.is_empty() {
+    let removed_ids = if !dry_run && !prunable.is_empty() {
         let drop_set: BTreeSet<&str> = prunable.iter().map(String::as_str).collect();
         store
             .snapshot
@@ -348,12 +367,21 @@ fn run_phase_6_prune_stale(store: &mut MnemaStore, dry_run: bool, now: i64) -> S
             .snapshot
             .memory_graph_edges
             .retain(|e| !drop_set.contains(e.memory_id.as_str()));
-    }
+        prunable.clone()
+    } else {
+        Vec::new()
+    };
 
-    format!(
-        "phase 6 (prune_stale): pruned={}, tombstones_preserved={tombstone_count}, timeline_preserved={timeline_count}, dry_run={dry_run}",
+    let removed_summary = if prunable.is_empty() {
+        "none".to_string()
+    } else {
+        prunable.join(",")
+    };
+    let note = format!(
+        "phase 6 (prune_stale): pruned={}, min_age_days={min_age_days}, kept_young={kept_young}, removed_ids=[{removed_summary}], tombstones_preserved={tombstone_count}, timeline_preserved={timeline_count}, dry_run={dry_run}",
         prunable.len()
-    )
+    );
+    (note, removed_ids)
 }
 
 fn run_phase_7_compact(store: &mut MnemaStore, dry_run: bool) -> Result<String, MemoryError> {
@@ -374,10 +402,7 @@ fn run_phase_7_compact(store: &mut MnemaStore, dry_run: bool) -> Result<String, 
     ))
 }
 
-/// Run (or resume) the sliced 7-Phase Dream Cycle.
-///
-/// Enforces fail-closed MCP gating: if `is_mcp_call && !dry_run && !cfg.admin_policy.allow_mcp_dream_apply`,
-/// returns `Err(MemoryError::PolicyDenied)`.
+/// Run (or resume) the sliced 7-Phase Dream Cycle using `cfg.admin_policy.prune_min_age_days`.
 pub fn run_dream(
     store: &mut MnemaStore,
     cfg: &MnemaConfig,
@@ -385,6 +410,30 @@ pub fn run_dream(
     max_slices: usize,
     resume_run_id: Option<&str>,
     is_mcp_call: bool,
+) -> Result<MaintenanceRun, MemoryError> {
+    run_dream_with_min_age(
+        store,
+        cfg,
+        dry_run,
+        max_slices,
+        resume_run_id,
+        is_mcp_call,
+        cfg.admin_policy.prune_min_age_days,
+    )
+}
+
+/// Run (or resume) the sliced 7-Phase Dream Cycle with an explicit `min_age_days` floor for Phase 6.
+///
+/// Enforces fail-closed MCP gating: if `is_mcp_call && !dry_run && !cfg.admin_policy.allow_mcp_dream_apply`,
+/// returns `Err(MemoryError::PolicyDenied)`.
+pub fn run_dream_with_min_age(
+    store: &mut MnemaStore,
+    cfg: &MnemaConfig,
+    dry_run: bool,
+    max_slices: usize,
+    resume_run_id: Option<&str>,
+    is_mcp_call: bool,
+    min_age_days: u64,
 ) -> Result<MaintenanceRun, MemoryError> {
     if is_mcp_call && !dry_run && !cfg.admin_policy.allow_mcp_dream_apply {
         return Err(MemoryError::PolicyDenied(
@@ -433,6 +482,7 @@ pub fn run_dream(
             current_phase: 1,
             slices_completed: 0,
             notes: Vec::new(),
+            pruned_ids: Vec::new(),
         }
     };
 
@@ -452,7 +502,12 @@ pub fn run_dream(
             3 => run_phase_3_aging_importance(store, effective_dry_run, now),
             4 => run_phase_4_orphan_link_hygiene(store, effective_dry_run),
             5 => run_phase_5_room_segment_refresh(store, effective_dry_run),
-            6 => run_phase_6_prune_stale(store, effective_dry_run, now),
+            6 => {
+                let (note, removed) =
+                    run_phase_6_prune_stale(store, effective_dry_run, now, min_age_days);
+                run.pruned_ids.extend(removed);
+                note
+            }
             _ => run_phase_7_compact(store, effective_dry_run)?,
         };
         run.notes.push(note);
@@ -591,6 +646,21 @@ mod tests {
         assert_eq!(store.snapshot.tombstones.len(), 1);
         let timeline_before = store.snapshot.timeline.len();
 
+        // Young deprecated memory (< 30 days) MUST NOT be hard-deleted by default dream apply!
+        let young_run = run_dream(&mut store, &cfg, false, 7, None, false).expect("young dream");
+        assert!(
+            store.snapshot.memories.contains_key(&doomed.id),
+            "recently forgotten memory must be preserved when younger than min_age_days"
+        );
+        assert!(young_run.pruned_ids.is_empty());
+
+        // Age the deprecated record past 30 days so Phase 6 may prune it and report its ID.
+        if let Some(m) = store.snapshot.memories.get_mut(&doomed.id) {
+            let old_ts = now_ms() - 35 * MS_PER_DAY;
+            m.deprecated_at_ms = Some(old_ts);
+            m.updated_at_ms = old_ts;
+        }
+
         // Execute first 3 slices via CLI (apply mode).
         let run1 = run_dream(&mut store, &cfg, false, 3, None, false).expect("slices 1..3");
         assert_eq!(run1.slices_completed, 3);
@@ -604,9 +674,11 @@ mod tests {
         assert!(run2.completed_at_ms.is_some());
         assert_eq!(run2.notes.len(), 7);
 
-        // Stale unreferenced deprecated memory was pruned, pinned survived,
+        // Aged stale unreferenced deprecated memory was pruned & reported, pinned survived,
         // and permanent tombstone + timeline survived Phase 6!
         assert!(!store.snapshot.memories.contains_key(&doomed.id));
+        assert!(run2.pruned_ids.contains(&doomed.id));
+        assert!(run2.notes[5].contains(&doomed.id));
         assert!(store.snapshot.memories.contains_key(&pinned.id));
         assert_eq!(store.snapshot.tombstones.len(), 1);
         assert!(store.snapshot.timeline.len() >= timeline_before);

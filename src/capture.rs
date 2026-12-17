@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 
 use crate::config::MnemaConfig;
 use crate::embedder::Embedder;
-use crate::memory::{deprecate_target_preserving_valid_until, push_timeline_event, MemoryError};
+use crate::memory::{
+    deprecate_target_preserving_valid_until, is_tombstoned_content, push_timeline_event,
+    MemoryError,
+};
 use crate::rooms::ensure_room_exists;
 use crate::store::MnemaStore;
 use crate::types::{
@@ -16,7 +19,6 @@ use crate::types::{
 use crate::velum::crypto::{sha256_hex, uuid_v7};
 use crate::velum::json::JsonValue;
 use crate::velum::privacy::redact;
-use crate::velum::unicode::tombstone_hash;
 
 /// Maximum character count preserved for tool-role observation payloads.
 pub const MAX_TOOL_CONTENT_CHARS: usize = 2000;
@@ -407,8 +409,7 @@ pub fn process_capture_batch(
         };
 
         // Re-check permanent rejected-value tombstones before creating any memory!
-        let thash = tombstone_hash(&fact_text);
-        if store.snapshot.tombstones.contains_key(&thash) {
+        if is_tombstoned_content(&store.snapshot, &fact_text) {
             skipped_tombstoned += 1;
             continue;
         }

@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Security & HTTP Daemon Hardening
+- **Mandatory auth on `mnema-serve` (`src/serve_auth.rs`, `src/server.rs`):** Every HTTP route (including `/health` and `/export`) now requires a valid Bearer token. Non-loopback binds are refused without an owner-supplied token (`MNEMA_ADMIN_TOKEN` / `MNEMA_TOKEN` or `[auth].admin_token_sha256`). On Unix loopback first start, a 32-byte token is generated from `/dev/urandom` and persisted at `<MNEMA_HOME>/serve.token` (`0600`); on Windows without an owner-supplied token, startup fails with a one-line instruction.
+- **Cross-site request protection (`src/serve_auth.rs`, `src/server.rs`):** `Host`, `Origin`, and `Sec-Fetch-Site` headers are checked on every request (`403` on cross-site or mismatched `Origin`), and write endpoints require `Content-Type: application/json` (`415` otherwise).
+- **Removed network/model embedders (`src/embedder.rs`, `src/cli.rs`):** Removed `OpenAiEmbedder` (and its `curl_request` path) and `OllamaEmbedder` so Mnema makes zero outbound network or remote model calls. *(Removed capability: remote OpenAI and HTTP Ollama embedding backends.)*
+
+### History Preservation, Locking & Tombstones
+- **Non-destructive `update` (`src/memory.rs`):** Updating memory content now creates a new superseding record linked via `EdgeType::Supersedes` and deprecates the older record instead of overwriting it in place, keeping historical text reachable via `--at`, `mnema_provenance`, and `mnema_timeline`.
+- **Dream Phase 6 retention age (`src/dream.rs`, `src/types.rs`, `src/config.rs`):** `dream --apply` never hard-deletes deprecated or expired memories younger than `min_age_days` (default `30`, configurable via `[admin_policy].prune_min_age_days`, `--min-age-days`, or MCP `min_age_days`) and reports exact `pruned_ids`.
+- **Past-time query fixes (`src/memory.rs`, `src/search.rs`):** Forgetting an already superseded memory preserves its original `deprecated_at_ms` and `valid_until_ms`. `--valid-at` alone now evaluates validity windows across full history including superseded records.
+- **Windows lock retry & holder diagnostics (`src/store.rs`, `src/server.rs`):** `store.lock` creation and atomic renames retry on transient Windows OS errors 5, 32, and 33; when `mnema-serve` holds the store, contending writes fail with a message naming `mnema-serve` and the holding PID.
+- **Per-operation MCP locking & `--version`:** Documented untagged `ac1b00c` change acquiring `store.lock` per MCP write operation and adding `--version`.
+- **Trailing-punctuation tombstones (`src/memory.rs`, `src/capture.rs`):** Rejected-value tombstones strip trailing sentence punctuation (`.`, `!`, `?`, `;`, `:`) after NFKC normalisation so appending a full stop cannot bypass a tombstone.
+- **Tilde expansion & sidecar verification (`src/server.rs`, `src/search.rs`):** `--home ~/.mnema` and `MNEMA_HOME` expand leading `~` instead of creating a literal `~` directory; `vectors.keys` is now written and verified/rebuilt on writable load and commit.
+
+### Reader-First Recall, Tool Groups, Validation & Lean Output
+- **Zero-setup live sibling store reader (`src/recall_live.rs`, `src/tandem.rs`, `src/search.rs`):** `mnema_recall` and `mnema recall` read sibling stores (`.swarmnotes`, `.libellus`, `.wikifier`, `.trammel`, `.adsertio`, `.atlas`, plus `SWARMNOTES_DIR`/`LIBELLUS_DIR`/`ADSERTIO_DIR`/`TRAMMEL_DB_PATH`) on demand within a time bound with zero prior sync step and zero foreign writes. Fixed Windows CRLF frontmatter parsing and Relatum `summary:` extraction.
+- **Empty-result diagnostics (`why_empty`):** Empty recall and list answers include a single-sentence `why_empty` field reporting which sources were read, record counts, pre-filter match count, which filter removed matches, and a follow-up call.
+- **Honest retrieval, relevance floor & exact `--strict` (`src/search.rs`, `src/fuzzy.rs`, `src/mcp.rs`):** Descriptions and docs state "keyword and fuzzy-word recall" for the built-in hashed bag-of-words default rather than "semantic". Added a stopword-aware relevance floor so unrelated queries return empty, and changed `--strict` to require all meaningful query words verbatim (disabling fuzzy rescue).
+- **MCP tool groups & folded aliases (`src/mcp_groups.rs`, `src/mcp.rs`):** Organised all tools into 8 primary groups (38 tools: `core`, `edit`, `audit`, `rooms`, `docs`, `skills`, `graph`, `maintenance`) plus `aliases` (off by default: `mnema_search`, `mnema_room_recall`, `mnema_room_search`, `mnema_room_memories`, folded into `mnema_recall` and `mnema_list`). Added `MNEMA_TOOLS` / `MNEMA_DISABLE` filtering; unknown names exit 2 with a single-line error.
+- **Strict input validation (`src/mcp_validate.rs`, `src/mcp_format.rs`, `src/mcp.rs`, `src/cli.rs`):** Unknown parameters, missing `query`, invalid `at`/`valid_at` timestamps, and non-boolean values like `tombstone: "yes"` are refused with errors naming the parameter and expected form. Valid ISO-8601 dates/timestamps (`YYYY-MM-DD`, RFC 3339) are parsed cleanly.
+- **Lean compact MCP output & agent defaults (`src/mcp_format.rs`, `src/mcp.rs`, `src/memory.rs`):** MCP responses emit compact JSON with per-hit (600 chars) and total-response (12,000 chars) caps, write acks return IDs rather than full unfenced records, and agent writes over MCP default to `author_type: "agent"` and `trust_tier: "observed"`.
+- **Hermetic test suite (`tests/adversarial_samples.rs`, `tests/round6_regressions.rs`):** Removed machine-specific host paths from adversarial tests and added Round 6 regression tests.
+
 ## 0.1.1 (2026-12-15)
 
 ### Windows Adversarial Hardening Fixes

@@ -490,16 +490,60 @@ pub(crate) fn should_add_inverse_referenced_by(edge_type: EdgeType) -> bool {
     )
 }
 
+/// Mnema-level canonical tombstone form: applies Velum's NFKC + invisible-strip + casefold
+/// normalization, then strips trailing sentence-ending punctuation (`.`, `!`, `?`, `;`, `:`)
+/// so appending a trailing full stop cannot bypass a rejected-value tombstone.
+pub fn mnema_tombstone_canonical(input: &str) -> String {
+    let base = tombstone_canonical(input);
+    let trimmed = base
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '.' | '!' | '?' | ';' | ':' | '\u{3002}' | '\u{FF0E}' | '\u{FF01}' | '\u{FF1F}'
+            ) || c.is_whitespace()
+        })
+        .trim();
+    if trimmed.is_empty() {
+        base
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// SHA-256 hex digest of [`mnema_tombstone_canonical`].
+pub fn mnema_tombstone_hash(input: &str) -> String {
+    sha256_hex(mnema_tombstone_canonical(input).as_bytes())
+}
+
+pub(crate) fn is_tombstoned_content(store: &StoreSnapshot, content: &str) -> bool {
+    let mh = mnema_tombstone_hash(content);
+    if store.tombstones.contains_key(&mh) {
+        return true;
+    }
+    let legacy = tombstone_hash(content);
+    store.tombstones.contains_key(&legacy)
+}
+
 pub(crate) fn deprecate_target_preserving_valid_until(
     target: &mut MemoryRecord,
     reason: String,
     now: i64,
 ) {
-    target.deprecated = true;
-    target.deprecate_reason = Some(reason);
-    target.deprecated_at_ms = Some(now);
-    if !target.caller_valid_until_set {
-        target.valid_until_ms = Some(now);
+    if !target.deprecated {
+        target.deprecated = true;
+        target.deprecate_reason = Some(reason);
+        target.deprecated_at_ms = Some(now);
+        if !target.caller_valid_until_set {
+            target.valid_until_ms = Some(now);
+        }
+    } else {
+        // Already deprecated (e.g. superseded): never re-stamp deprecated_at_ms or valid_until_ms!
+        if target.deprecated_at_ms.is_none() {
+            target.deprecated_at_ms = Some(now);
+        }
+        if !target.caller_valid_until_set && target.valid_until_ms.is_none() {
+            target.valid_until_ms = target.deprecated_at_ms;
+        }
     }
     target.updated_at_ms = now;
 }
@@ -531,9 +575,8 @@ pub fn remember(
     }
     let content = red.text;
 
-    // 2. Permanent Rejected-Value Tombstone check (NFKC + 23-range invisible-stripped).
-    let t_hash = tombstone_hash(&content);
-    if store.snapshot.tombstones.contains_key(&t_hash) {
+    // 2. Permanent Rejected-Value Tombstone check (NFKC + invisible-stripped + trailing punctuation).
+    if is_tombstoned_content(&store.snapshot, &content) {
         return Err(MemoryError::RejectedValue("409 rejected_value".into()));
     }
 
@@ -670,6 +713,11 @@ pub fn remember(
     }
 
     // 9. Construct record and apply atomic mutation (snapshot rollback on WAL commit failure).
+    let author_type = req.author_type.unwrap_or(AuthorType::Human);
+    let default_trust = match author_type {
+        AuthorType::Agent => TrustTier::Observed,
+        AuthorType::Human | AuthorType::System => TrustTier::Direct,
+    };
     let record = MemoryRecord {
         id: new_id.clone(),
         content: content.clone(),
@@ -694,8 +742,8 @@ pub fn remember(
         source: req.source,
         source_type: req.source_type.unwrap_or(SourceType::Manual),
         author: req.author.clone(),
-        author_type: req.author_type.unwrap_or(AuthorType::Human),
-        trust_tier: req.trust_tier.unwrap_or(TrustTier::Direct),
+        author_type,
+        trust_tier: req.trust_tier.unwrap_or(default_trust),
         source_hash: sha256_hex(content.as_bytes()),
         external_ref: req.external_ref,
         embedding: Some(embedding),
@@ -872,6 +920,10 @@ pub fn list_memories(
 }
 
 /// Update an existing memory, re-checking privacy redaction and rejected-value tombstones if content changes.
+///
+/// When `req.content` is provided, history is preserved: the old record stays intact and is
+/// deprecated (`superseded by <new_id>`), while a new record linked via `EdgeType::Supersedes`
+/// carries the updated text. Past-time (`at`) queries, provenance, and timeline keep the old text.
 pub fn update_memory(
     store: &mut MnemaStore,
     cfg: &MnemaConfig,
@@ -896,8 +948,7 @@ pub fn update_memory(
                 "privacy_strict_rejected: secrets detected in updated content".into(),
             ));
         }
-        let t_hash = tombstone_hash(&red.text);
-        if store.snapshot.tombstones.contains_key(&t_hash) {
+        if is_tombstoned_content(&store.snapshot, &red.text) {
             return Err(MemoryError::RejectedValue("409 rejected_value".into()));
         }
         let emb = embedder
@@ -912,8 +963,133 @@ pub fn update_memory(
     });
 
     let now = now_ms();
+    let actor = req.actor.as_deref().unwrap_or("system");
     let backup = store.snapshot.clone();
 
+    if let Some((new_text, new_emb)) = new_content_and_emb {
+        // Content update supersedes: preserve old record & text intact for bitemporal history!
+        let old_snapshot = store
+            .snapshot
+            .memories
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| MemoryError::NotFound(format!("memory not found: {id}")))?;
+        let eff_now = now.max(old_snapshot.created_at_ms.saturating_add(1));
+
+        let next_valid_from = req.valid_from_ms.unwrap_or(eff_now);
+        let (next_valid_until, next_caller_vu) = match req.valid_until_ms {
+            Some(v) => (v, v.is_some()),
+            None => (
+                if old_snapshot.caller_valid_until_set {
+                    old_snapshot.valid_until_ms
+                } else {
+                    None
+                },
+                old_snapshot.caller_valid_until_set,
+            ),
+        };
+        if let Some(vu) = next_valid_until {
+            if vu < next_valid_from {
+                return Err(MemoryError::InvalidInput(
+                    "valid_until_ms cannot precede valid_from_ms".into(),
+                ));
+            }
+        }
+
+        let new_id = uuid_v7();
+        let new_rec = MemoryRecord {
+            id: new_id.clone(),
+            content: new_text.clone(),
+            tags: req
+                .tags
+                .map(|t| clean_tags(&t))
+                .unwrap_or(old_snapshot.tags),
+            metadata: req.metadata.unwrap_or(old_snapshot.metadata),
+            created_at_ms: eff_now,
+            updated_at_ms: eff_now,
+            access_count: 0,
+            recall_count: 0,
+            last_accessed_ms: eff_now,
+            deprecated: false,
+            deprecate_reason: None,
+            deprecated_at_ms: None,
+            valid_from_ms: next_valid_from,
+            valid_until_ms: next_valid_until,
+            caller_valid_until_set: next_caller_vu,
+            memory_type: req.memory_type.unwrap_or(old_snapshot.memory_type),
+            importance: req
+                .importance
+                .map(|v| v.clamp(0.0, 1.0))
+                .unwrap_or(old_snapshot.importance),
+            pinned: req.pinned.unwrap_or(old_snapshot.pinned),
+            room: resolved_room_opt.unwrap_or(old_snapshot.room),
+            slug: None,
+            source: old_snapshot.source,
+            source_type: old_snapshot.source_type,
+            author: req.actor.clone().or(old_snapshot.author),
+            author_type: old_snapshot.author_type,
+            trust_tier: old_snapshot.trust_tier,
+            source_hash: sha256_hex(new_text.as_bytes()),
+            external_ref: old_snapshot.external_ref,
+            embedding: Some(new_emb),
+        };
+
+        if let Some(old_mem) = store.snapshot.memories.get_mut(&id) {
+            deprecate_target_preserving_valid_until(
+                old_mem,
+                format!("superseded by {new_id}"),
+                eff_now,
+            );
+        }
+        store
+            .snapshot
+            .memories
+            .insert(new_id.clone(), new_rec.clone());
+        let _ = add_edge_if_absent(
+            &mut store.snapshot,
+            &new_id,
+            &id,
+            EdgeType::Supersedes,
+            1.0,
+            eff_now,
+            Some("updated memory".to_string()),
+        );
+        let _ = add_edge_if_absent(
+            &mut store.snapshot,
+            &id,
+            &new_id,
+            EdgeType::ReferencedBy,
+            1.0,
+            eff_now,
+            Some("superseded by update".to_string()),
+        );
+        push_timeline_event(
+            &mut store.snapshot,
+            "update_memory",
+            &new_id,
+            actor,
+            format!("superseded {id} with updated content"),
+        );
+        push_timeline_event(
+            &mut store.snapshot,
+            "superseded",
+            &id,
+            actor,
+            format!("superseded by {new_id} via update"),
+        );
+
+        let payload = JsonValue::object(vec![
+            ("id", JsonValue::Str(new_id)),
+            ("superseded_id", JsonValue::Str(id)),
+        ]);
+        if let Err(err) = store.commit_frame("update_memory", &payload) {
+            store.snapshot = backup;
+            return Err(MemoryError::Storage(err));
+        }
+        return Ok(new_rec);
+    }
+
+    // Metadata-only update (content unchanged): apply in-place.
     let updated = {
         let mem = store
             .snapshot
@@ -934,11 +1110,6 @@ pub fn update_memory(
             }
         }
 
-        if let Some((text, emb)) = new_content_and_emb {
-            mem.source_hash = sha256_hex(text.as_bytes());
-            mem.content = text;
-            mem.embedding = Some(emb);
-        }
         if let Some(tags) = req.tags {
             mem.tags = clean_tags(&tags);
         }
@@ -968,13 +1139,12 @@ pub fn update_memory(
         mem.clone()
     };
 
-    let actor = req.actor.as_deref().unwrap_or("system");
     push_timeline_event(
         &mut store.snapshot,
         "update_memory",
         &id,
         actor,
-        "updated memory record".into(),
+        "updated memory metadata".into(),
     );
 
     let payload = JsonValue::object(vec![("id", JsonValue::Str(id))]);
@@ -1012,8 +1182,8 @@ pub fn forget_memory(
     };
 
     if tombstone {
-        let hash = tombstone_hash(&forgotten.content);
-        let canon = tombstone_canonical(&forgotten.content);
+        let hash = mnema_tombstone_hash(&forgotten.content);
+        let canon = mnema_tombstone_canonical(&forgotten.content);
         let preview: String = canon.chars().take(120).collect();
         store.snapshot.tombstones.insert(
             hash.clone(),
@@ -1087,8 +1257,8 @@ pub fn forget_bulk(
             deprecate_target_preserving_valid_until(mem, reason.to_string(), now);
             let snapshot_mem = mem.clone();
             if tombstone {
-                let hash = tombstone_hash(&snapshot_mem.content);
-                let canon = tombstone_canonical(&snapshot_mem.content);
+                let hash = mnema_tombstone_hash(&snapshot_mem.content);
+                let canon = mnema_tombstone_canonical(&snapshot_mem.content);
                 let preview: String = canon.chars().take(120).collect();
                 store.snapshot.tombstones.insert(
                     hash.clone(),
@@ -1146,8 +1316,8 @@ pub fn tombstone_add(
         ));
     }
     let now = now_ms();
-    let hash = tombstone_hash(value);
-    let canon = tombstone_canonical(value);
+    let hash = mnema_tombstone_hash(value);
+    let canon = mnema_tombstone_canonical(value);
     let preview: String = canon.chars().take(120).collect();
     let rec = TombstoneRecord {
         hash: hash.clone(),
@@ -1182,7 +1352,12 @@ pub fn tombstone_remove(
     let key = if store.snapshot.tombstones.contains_key(hash_or_value.trim()) {
         hash_or_value.trim().to_string()
     } else {
-        tombstone_hash(hash_or_value)
+        let mh = mnema_tombstone_hash(hash_or_value);
+        if store.snapshot.tombstones.contains_key(&mh) {
+            mh
+        } else {
+            tombstone_hash(hash_or_value)
+        }
     };
     let backup = store.snapshot.clone();
     let Some(removed) = store.snapshot.tombstones.remove(&key) else {
@@ -1660,14 +1835,45 @@ pub fn provenance_report(
         })
         .collect();
 
-    let thash = tombstone_hash(&mem.content);
-    let tombstoned = store.tombstones.contains_key(&thash);
+    let thash = mnema_tombstone_hash(&mem.content);
+    let tombstoned = is_tombstoned_content(store, &mem.content);
+
+    // Walk supersedes chain so provenance always exposes superseded predecessor text.
+    let mut supersedes_history: Vec<JsonValue> = Vec::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cur = id.clone();
+    visited.insert(cur.clone());
+    while let Some(edge) = store
+        .memory_edges
+        .iter()
+        .find(|e| e.source_id == cur && e.edge_type == EdgeType::Supersedes)
+    {
+        if !visited.insert(edge.target_id.clone()) {
+            break;
+        }
+        if let Some(prev) = store.memories.get(&edge.target_id) {
+            supersedes_history.push(JsonValue::object(vec![
+                ("id", JsonValue::Str(prev.id.clone())),
+                ("content", JsonValue::Str(prev.content.clone())),
+                ("created_at_ms", JsonValue::Int(prev.created_at_ms)),
+                (
+                    "deprecated_at_ms",
+                    match prev.deprecated_at_ms {
+                        Some(v) => JsonValue::Int(v),
+                        None => JsonValue::Null,
+                    },
+                ),
+            ]));
+        }
+        cur = edge.target_id.clone();
+    }
 
     Ok(JsonValue::object(vec![
         ("id", JsonValue::Str(mem.id.clone())),
         ("memory", mem.to_json()),
         ("tombstone_hash", JsonValue::Str(thash)),
         ("tombstoned", JsonValue::Bool(tombstoned)),
+        ("supersedes_history", JsonValue::Array(supersedes_history)),
         ("outgoing_edges", JsonValue::Array(outgoing)),
         ("incoming_edges", JsonValue::Array(incoming)),
         ("doc_edges", JsonValue::Array(doc_edges)),
@@ -2189,6 +2395,96 @@ mod tests {
                 && e.target_id == m2.id
                 && e.edge_type == EdgeType::Supersedes
         }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_supersedes_history_and_forget_does_not_restamp_and_tombstone_blocks_period() {
+        let dir = temp_home("history-keep");
+        let cfg = MnemaConfig::verbatim_default(dir.clone());
+        let mut store = MnemaStore::open(&dir).expect("open");
+        let emb = HashTestEmbedder;
+        let mut session = SessionState::new();
+
+        // 1. Finding 2: update supersedes keeping old text reachable in store, provenance, timeline.
+        let old = remember(
+            &mut store,
+            &cfg,
+            &emb,
+            &mut session,
+            RememberRequest {
+                content: "Retry failed requests at most 3 times".into(),
+                room: Some("ops:retry".into()),
+                ..Default::default()
+            },
+        )
+        .expect("old");
+        let t_before = old.created_at_ms;
+
+        let new_rec = update_memory(
+            &mut store,
+            &cfg,
+            &emb,
+            &old.id,
+            UpdateMemoryRequest {
+                content: Some("Retry failed requests at most 9 times".into()),
+                actor: Some("reviewer".into()),
+                ..Default::default()
+            },
+        )
+        .expect("update");
+        assert_ne!(
+            new_rec.id, old.id,
+            "content update must supersede with new id"
+        );
+        let old_after = store.snapshot.memories.get(&old.id).expect("old kept");
+        assert_eq!(old_after.content, "Retry failed requests at most 3 times");
+        assert!(old_after.deprecated);
+        let sup_ts = old_after.deprecated_at_ms.expect("deprecated_at_ms set");
+        assert!(
+            sup_ts > t_before,
+            "supersede timestamp must follow creation"
+        );
+
+        let prov = provenance_report(&store.snapshot, &new_rec.id).expect("prov");
+        let hist = prov
+            .get("supersedes_history")
+            .and_then(JsonValue::as_array)
+            .expect("supersedes_history");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(
+            hist[0].get("content").and_then(JsonValue::as_str),
+            Some("Retry failed requests at most 3 times")
+        );
+
+        // 2. Finding 4a: forgetting an already superseded memory must NOT re-stamp deprecated_at_ms.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        forget_memory(&mut store, &old.id, true, "tombstone old", Some("admin"))
+            .expect("forget superseded");
+        let old_forgotten = store.snapshot.memories.get(&old.id).expect("old kept");
+        assert_eq!(
+            old_forgotten.deprecated_at_ms,
+            Some(sup_ts),
+            "forgetting superseded memory must not re-stamp deprecated_at_ms"
+        );
+
+        // 3. Finding 9: trailing period variant is blocked by tombstone.
+        let blocked = remember(
+            &mut store,
+            &cfg,
+            &emb,
+            &mut session,
+            RememberRequest {
+                content: "Retry failed requests at most 3 times.".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            blocked,
+            Err(MemoryError::RejectedValue("409 rejected_value".into())),
+            "trailing full stop must not bypass tombstone"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

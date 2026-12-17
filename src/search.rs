@@ -12,16 +12,22 @@
 //!     `--strict`, `--pack --budget` packing, and side-effect-free `--explain` / `--enrich`.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::MnemaConfig;
 use crate::embedder::{build_embedder, build_embedder_readonly, is_cjk_char, Embedder};
-use crate::fuzzy::{fuzzy_score_document, split_identifier, MinHashLsh, TrigramIndex};
+use crate::fuzzy::{
+    fuzzy_score_document, is_query_stopword, split_identifier, MinHashLsh, TrigramIndex,
+};
+use crate::recall_live::{
+    detect_available_project_stores, LiveTandemCache, DEFAULT_LIVE_SCAN_BUDGET,
+};
 use crate::transformer::truncate_utf8_chars;
 use crate::types::{
-    now_ms, DocumentRecord, MemoryRecord, RecallHit, RecallQuery, RecallStrategy, StoreSnapshot,
+    now_ms, DocumentRecord, FederatedRef, MemoryRecord, RecallHit, RecallQuery, RecallStrategy,
+    StoreSnapshot,
 };
 use crate::vec_index::{cosine_similarity, l2_normalize, VectorEngine};
 use crate::velum::crypto::Sha256;
@@ -146,12 +152,23 @@ impl Bm25Index {
         let norm_phrase = normalize_phrase(query);
         let check_phrase = q_terms.len() >= 2 && norm_phrase.len() >= 4;
 
-        // Deduplicate query terms while keeping query-term frequency weights mild.
+        // Deduplicate query terms; drop common stopwords whenever meaningful terms exist
+        // so unrelated queries do not score high solely on "the", "is", "on", etc.
+        let non_stop: Vec<&str> = q_terms
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !crate::fuzzy::is_query_stopword(t))
+            .collect();
+        let active_terms: Vec<&str> = if non_stop.is_empty() {
+            q_terms.iter().map(String::as_str).collect()
+        } else {
+            non_stop
+        };
         let mut unique_terms: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
-        for t in &q_terms {
-            if seen.insert(t.as_str()) {
-                unique_terms.push(t.clone());
+        for t in active_terms {
+            if seen.insert(t) {
+                unique_terms.push(t.to_string());
             }
         }
 
@@ -368,7 +385,15 @@ impl RecallCache {
 // SearchEngine
 // ============================================================================
 
-/// Complete multi-source bitemporal hybrid retrieval engine.
+/// Result of a recall query, pairing hits with a single-sentence `why_empty` explanation
+/// whenever `hits` is empty.
+#[derive(Debug, Clone)]
+pub struct RecallOutcome {
+    pub hits: Vec<RecallHit>,
+    pub why_empty: Option<String>,
+}
+
+/// Complete multi-source bitemporal keyword, vector, and gated-fuzzy retrieval engine.
 pub struct SearchEngine {
     pub bm25: Bm25Index,
     pub vec_index: VectorEngine,
@@ -378,6 +403,7 @@ pub struct SearchEngine {
     cache: RecallCache,
     indexed_fingerprint: String,
     exact_vecs: HashMap<String, Vec<f32>>,
+    live_cache: LiveTandemCache,
 }
 
 impl SearchEngine {
@@ -392,6 +418,7 @@ impl SearchEngine {
             cache: RecallCache::new(RECALL_CACHE_CAP),
             indexed_fingerprint: String::new(),
             exact_vecs: HashMap::new(),
+            live_cache: LiveTandemCache::new(),
         }
     }
 
@@ -413,8 +440,44 @@ impl SearchEngine {
         self.vec_index.save_keys_sidecar(path)
     }
 
+    /// Verify `vectors.keys` sidecar against the in-memory vector index and heal/rebuild
+    /// when missing or tampered. In `readonly` mode, checks integrity without writing disk.
+    pub fn verify_or_rebuild_keys_sidecar(
+        &mut self,
+        home_dir: &Path,
+        store: &StoreSnapshot,
+        readonly: bool,
+    ) -> Result<bool, String> {
+        self.ensure_synced(store);
+        let keys_path = home_dir.join("vectors.keys");
+        if readonly {
+            if !keys_path.is_file() {
+                return Ok(false);
+            }
+            return Ok(self.vec_index.verify_keys_sidecar(&keys_path).is_err());
+        }
+        if !home_dir.is_dir() {
+            return Ok(false);
+        }
+        let mut corpus: Vec<(String, Vec<f32>)> = self
+            .exact_vecs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        corpus.sort_by(|a, b| a.0.cmp(&b.0));
+        self.vec_index.verify_or_rebuild(&keys_path, || corpus)
+    }
+
     /// Force a full re-index from `store`.
     pub fn reindex(&mut self, store: &StoreSnapshot) {
+        self.reindex_with_live(store, None);
+    }
+
+    fn reindex_with_live(
+        &mut self,
+        store: &StoreSnapshot,
+        live_refs: Option<&BTreeMap<String, FederatedRef>>,
+    ) {
         self.bm25.clear();
         self.vec_index.clear();
         self.trigram.clear();
@@ -459,50 +522,151 @@ impl SearchEngine {
             self.exact_vecs.insert(ns_key, vec);
         }
 
+        let mut indexed_canon: HashSet<&str> = HashSet::new();
+        if let Some(live) = live_refs {
+            for fref in live.values() {
+                indexed_canon.insert(fref.canonical_ref.as_str());
+                self.index_federated_ref(fref, expected_dims);
+            }
+        }
         for fref in store.federated_refs.values() {
-            let ns_key = fed_ns_key(&fref.id);
-            let title_proj = format!("{} {}", fref.title, fref.project);
-            self.bm25
-                .upsert(ns_key.clone(), &title_proj, &fref.tags, &fref.content);
-            let fuzzy_text = build_fuzzy_text(&fref.title, &fref.content, &fref.tags);
-            self.trigram.upsert(ns_key.clone(), &fuzzy_text);
-            self.lsh.upsert(ns_key.clone(), &fuzzy_text);
-
-            let vec = match &fref.embedding {
-                Some(v) if v.len() == expected_dims => l2_normalize(v),
-                _ => self
-                    .embedder
-                    .embed(&format!("{} {}", fref.title, fref.content))
-                    .map(|v| l2_normalize(&v))
-                    .unwrap_or_else(|_| vec![0.0_f32; expected_dims]),
-            };
-            let _ = self.vec_index.upsert(ns_key.clone(), &vec);
-            self.exact_vecs.insert(ns_key, vec);
+            if !indexed_canon.contains(fref.canonical_ref.as_str()) {
+                self.index_federated_ref(fref, expected_dims);
+            }
         }
 
-        self.indexed_fingerprint = compute_store_fingerprint(store, self.embedder.identity());
+        self.indexed_fingerprint =
+            compute_store_fingerprint_with_live(store, live_refs, self.embedder.identity());
+    }
+
+    fn index_federated_ref(&mut self, fref: &FederatedRef, expected_dims: usize) {
+        let ns_key = fed_ns_key(&fref.id);
+        let title_proj = format!("{} {}", fref.title, fref.project);
+        self.bm25
+            .upsert(ns_key.clone(), &title_proj, &fref.tags, &fref.content);
+        let fuzzy_text = build_fuzzy_text(&fref.title, &fref.content, &fref.tags);
+        self.trigram.upsert(ns_key.clone(), &fuzzy_text);
+        self.lsh.upsert(ns_key.clone(), &fuzzy_text);
+
+        let vec = match &fref.embedding {
+            Some(v) if v.len() == expected_dims => l2_normalize(v),
+            _ => self
+                .embedder
+                .embed(&format!("{} {}", fref.title, fref.content))
+                .map(|v| l2_normalize(&v))
+                .unwrap_or_else(|_| vec![0.0_f32; expected_dims]),
+        };
+        let _ = self.vec_index.upsert(ns_key.clone(), &vec);
+        self.exact_vecs.insert(ns_key, vec);
     }
 
     fn ensure_synced(&mut self, store: &StoreSnapshot) {
-        let fp = compute_store_fingerprint(store, self.embedder.identity());
+        self.ensure_synced_with_live(store, None);
+    }
+
+    fn ensure_synced_with_live(
+        &mut self,
+        store: &StoreSnapshot,
+        live_refs: Option<&BTreeMap<String, FederatedRef>>,
+    ) {
+        let fp = compute_store_fingerprint_with_live(store, live_refs, self.embedder.identity());
         if fp != self.indexed_fingerprint {
-            self.reindex(store);
+            self.reindex_with_live(store, live_refs);
         }
+    }
+
+    /// Execute recall with on-demand read-only live sibling store reading (zero sync step)
+    /// and a single-sentence `why_empty` diagnostic whenever no hits are returned.
+    pub fn recall_with_live(
+        &mut self,
+        store: &StoreSnapshot,
+        cfg: &MnemaConfig,
+        query: &RecallQuery,
+        active_dir: Option<&Path>,
+        explicit_sources: bool,
+    ) -> RecallOutcome {
+        let mut effective_query = query.clone();
+        let available_stores = detect_available_project_stores(active_dir);
+
+        if !explicit_sources
+            && effective_query.room.is_none()
+            && effective_query.at_ms.is_none()
+            && effective_query.valid_at_ms.is_none()
+            && !available_stores.is_empty()
+        {
+            let mut srcs = vec!["memory".to_string()];
+            for s in &available_stores {
+                srcs.push(s.clone());
+            }
+            effective_query.sources = srcs;
+        }
+
+        let norm_sources: Vec<String> = if effective_query.sources.is_empty() {
+            vec!["memory".to_string()]
+        } else {
+            effective_query
+                .sources
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        };
+        let want_all_tools = norm_sources.iter().any(|s| s == "all" || s == "all_tools");
+        let specific_tools: BTreeSet<String> = norm_sources
+            .iter()
+            .filter(|s| !matches!(s.as_str(), "memory" | "docs" | "doc" | "all_tools" | "all"))
+            .cloned()
+            .collect();
+
+        let live_refs = if want_all_tools || !specific_tools.is_empty() {
+            let summary = self.live_cache.refresh_for_sources(
+                self.embedder.as_ref(),
+                &specific_tools,
+                want_all_tools,
+                active_dir,
+                explicit_sources,
+                DEFAULT_LIVE_SCAN_BUDGET,
+            );
+            Some(summary.refs)
+        } else {
+            None
+        };
+
+        self.recall_internal(
+            store,
+            cfg,
+            &effective_query,
+            live_refs.as_ref(),
+            &available_stores,
+        )
     }
 
     /// Execute hybrid / vector / BM25 / fusion recall with gated fuzzy rescue,
     /// bitemporal filtering, post-cache Patch-6 scale-normalized boosts, graph rerank,
-    /// MMR diversity, strict cosine floor, budget packing, and side-effect-free explain.
+    /// MMR diversity, exact-word strict mode, budget packing, and side-effect-free explain.
     pub fn recall(
         &mut self,
         store: &StoreSnapshot,
         cfg: &MnemaConfig,
         query: &RecallQuery,
     ) -> Vec<RecallHit> {
+        self.recall_internal(store, cfg, query, None, &[]).hits
+    }
+
+    fn recall_internal(
+        &mut self,
+        store: &StoreSnapshot,
+        cfg: &MnemaConfig,
+        query: &RecallQuery,
+        live_refs: Option<&BTreeMap<String, FederatedRef>>,
+        available_stores: &[String],
+    ) -> RecallOutcome {
         if query.limit == 0 {
-            return Vec::new();
+            return RecallOutcome {
+                hits: Vec::new(),
+                why_empty: Some("Limit was 0; retry with limit >= 1.".to_string()),
+            };
         }
-        self.ensure_synced(store);
+        self.ensure_synced_with_live(store, live_refs);
 
         let strategy = query.strategy.unwrap_or(cfg.default_strategy);
         let effective_floor = if query.strict_floor > 0.0 {
@@ -524,6 +688,7 @@ impl SearchEngine {
             None => {
                 let computed = self.compute_pre_boost_candidates(
                     store,
+                    live_refs,
                     query,
                     strategy,
                     effective_floor,
@@ -535,7 +700,17 @@ impl SearchEngine {
         };
 
         if candidates.is_empty() {
-            return Vec::new();
+            let why = build_why_empty(
+                store,
+                live_refs,
+                query,
+                available_stores,
+                self.embedder.as_ref(),
+            );
+            return RecallOutcome {
+                hits: Vec::new(),
+                why_empty: Some(why),
+            };
         }
 
         // ---- Post-Cache Scale-Normalized Salience & Recency Boosts (Patch 6 fix!) ----
@@ -576,11 +751,7 @@ impl SearchEngine {
 
         let mut scored_hits: Vec<(String, RecallHit)> = Vec::with_capacity(candidates.len());
         for cand in candidates.drain(..) {
-            // Raw-cosine strict filter applies directly on raw_vector_sim.
-            if query.strict && cand.raw_vector_sim < effective_floor {
-                continue;
-            }
-
+            // Strict exact-word filtering is already enforced during candidate generation.
             let mut score = if boosts_active {
                 let base_ratio = if max_base > 1e-12 {
                     (cand.base_score.max(0.0) / max_base).clamp(0.0, 1.0)
@@ -732,18 +903,33 @@ impl SearchEngine {
             results = pack_hits_by_budget(results, budget);
         }
 
-        results
+        let why_empty = if results.is_empty() {
+            Some(build_why_empty(
+                store,
+                live_refs,
+                query,
+                available_stores,
+                self.embedder.as_ref(),
+            ))
+        } else {
+            None
+        };
+        RecallOutcome {
+            hits: results,
+            why_empty,
+        }
     }
 
     fn compute_pre_boost_candidates(
         &self,
         store: &StoreSnapshot,
+        live_refs: Option<&BTreeMap<String, FederatedRef>>,
         query: &RecallQuery,
         strategy: RecallStrategy,
         effective_floor: f64,
         candidate_window: usize,
     ) -> Vec<PreBoostCandidate> {
-        let eligible = collect_eligible_items(store, query);
+        let eligible = collect_eligible_items(store, live_refs, query);
         if eligible.is_empty() {
             return Vec::new();
         }
@@ -851,11 +1037,15 @@ impl SearchEngine {
             .map(|(idx, &(k, _))| (k, idx + 1))
             .collect();
 
-        // 4. Later / Gated Fuzzy Rescue.
-        let trigger_fuzzy = match query.fuzzy {
-            Some(true) => true,
-            Some(false) => false,
-            None => bm25_exact_hits < 3 || top_raw_vec_sim < effective_floor,
+        // 4. Later / Gated Fuzzy Rescue (disabled when --strict exact-word mode is requested).
+        let trigger_fuzzy = if query.strict {
+            false
+        } else {
+            match query.fuzzy {
+                Some(true) => true,
+                Some(false) => false,
+                None => bm25_exact_hits < 3 || top_raw_vec_sim < effective_floor,
+            }
         };
 
         let mut fuzzy_score_map: HashMap<&str, f64> = HashMap::new();
@@ -901,7 +1091,11 @@ impl SearchEngine {
         }
         let has_fuzzy_hits = !fuzzy_rank_map.is_empty();
 
-        // 5. Assemble calibrated scores per strategy & fuse gated fuzzy hits.
+        // 5. Assemble calibrated scores per strategy & fuse gated fuzzy hits with relevance floor.
+        let meaningful_terms = extract_meaningful_query_terms(&query.query);
+        let is_lexical_embedder = self.embedder.identity().starts_with("lexical-hash");
+        let query_nonempty = !query.query.trim().is_empty();
+
         let mut out: Vec<PreBoostCandidate> = Vec::new();
         for item in &eligible {
             let k = item.ns_key.as_str();
@@ -911,6 +1105,26 @@ impl SearchEngine {
             let fuzzy_rrf = fuzzy_rank_map
                 .get(k)
                 .map_or(0.0, |&r| 0.6 / (RRF_K + r as f64));
+
+            if query_nonempty {
+                if query.strict {
+                    // `--strict`: every meaningful query word must appear verbatim in the item.
+                    if !contains_all_exact_terms(&item.fuzzy_text, &meaningful_terms) {
+                        continue;
+                    }
+                } else {
+                    let any_term_hit =
+                        contains_any_meaningful_term(&item.fuzzy_text, &meaningful_terms);
+                    let passes_floor = if is_lexical_embedder {
+                        any_term_hit || fuzzy_s >= 0.55 || raw_vec >= 0.35
+                    } else {
+                        any_term_hit || fuzzy_s >= 0.55 || raw_vec >= 0.25
+                    };
+                    if !passes_floor {
+                        continue;
+                    }
+                }
+            }
 
             let (base_score, primary_mode, had_primary_hit) = match strategy {
                 RecallStrategy::Vector => {
@@ -1032,6 +1246,7 @@ struct EligibleItem<'a> {
 
 fn collect_eligible_items<'a>(
     store: &'a StoreSnapshot,
+    live_refs: Option<&'a BTreeMap<String, FederatedRef>>,
     query: &RecallQuery,
 ) -> Vec<EligibleItem<'a>> {
     let sources: Vec<String> = if query.sources.is_empty() {
@@ -1164,7 +1379,15 @@ fn collect_eligible_items<'a>(
     }
 
     if want_all_tools || !specific_tools.is_empty() {
-        for fref in store.federated_refs.values() {
+        let mut seen_canon: HashSet<&str> = HashSet::new();
+        let all_frefs = live_refs
+            .into_iter()
+            .flat_map(|m| m.values())
+            .chain(store.federated_refs.values());
+        for fref in all_frefs {
+            if !seen_canon.insert(fref.canonical_ref.as_str()) {
+                continue;
+            }
             if exclude_set.contains(fref.id.as_str()) {
                 continue;
             }
@@ -1225,7 +1448,7 @@ pub fn passes_bitemporal(mem: &MemoryRecord, at_ms: Option<i64>, valid_at_ms: Op
             }
         }
         None => {
-            if mem.deprecated {
+            if valid_at_ms.is_none() && mem.deprecated {
                 return false;
             }
         }
@@ -1481,7 +1704,11 @@ fn fed_ns_key(id: &str) -> String {
     format!("fed:{id}")
 }
 
-fn compute_store_fingerprint(store: &StoreSnapshot, embedder_id: &str) -> String {
+fn compute_store_fingerprint_with_live(
+    store: &StoreSnapshot,
+    live_refs: Option<&BTreeMap<String, FederatedRef>>,
+    embedder_id: &str,
+) -> String {
     let mut h = Sha256::new();
     h.update(embedder_id.as_bytes());
     h.update(&store.next_seq.to_le_bytes());
@@ -1503,7 +1730,310 @@ fn compute_store_fingerprint(store: &StoreSnapshot, embedder_id: &str) -> String
         h.update(id.as_bytes());
         h.update(f.sha256.as_bytes());
     }
+    if let Some(live) = live_refs {
+        h.update(&(live.len() as u64).to_le_bytes());
+        for (id, f) in live {
+            h.update(id.as_bytes());
+            h.update(f.sha256.as_bytes());
+        }
+    }
     crate::velum::crypto::hex_encode(&h.finalize())
+}
+
+fn extract_meaningful_query_terms(query: &str) -> Vec<String> {
+    let all: Vec<String> = tokenize_bm25(query);
+    let meaningful: Vec<String> = all
+        .iter()
+        .filter(|t| !is_query_stopword(t.as_str()))
+        .cloned()
+        .collect();
+    if meaningful.is_empty() {
+        all
+    } else {
+        meaningful
+    }
+}
+
+fn doc_token_set(text: &str) -> HashSet<String> {
+    let mut set: HashSet<String> = tokenize_bm25(text).into_iter().collect();
+    for tok in split_identifier(text) {
+        set.insert(tok);
+    }
+    set
+}
+
+fn contains_any_meaningful_term(doc_text: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let tokens = doc_token_set(doc_text);
+    terms.iter().any(|t| tokens.contains(t))
+}
+
+fn contains_all_exact_terms(doc_text: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let tokens = doc_token_set(doc_text);
+    terms.iter().all(|t| tokens.contains(t))
+}
+
+/// Build a one-sentence `why_empty` explanation naming which sources were read, how many
+/// records each held, how many matched before filters, which filter removed them, and the
+/// follow-up call that would return an answer.
+fn build_why_empty(
+    store: &StoreSnapshot,
+    live_refs: Option<&BTreeMap<String, FederatedRef>>,
+    query: &RecallQuery,
+    available_stores: &[String],
+    embedder: &dyn Embedder,
+) -> String {
+    let sources: Vec<String> = if query.sources.is_empty() {
+        vec!["memory".to_string()]
+    } else {
+        query
+            .sources
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect()
+    };
+    let want_all = sources.iter().any(|s| s == "all");
+    let want_memory = want_all || sources.iter().any(|s| s == "memory");
+    let want_docs = want_all || sources.iter().any(|s| s == "docs" || s == "doc");
+    let want_all_tools = want_all || sources.iter().any(|s| s == "all_tools");
+    let specific_tools: BTreeSet<&str> = sources
+        .iter()
+        .map(String::as_str)
+        .filter(|&s| s != "memory" && s != "docs" && s != "doc" && s != "all_tools" && s != "all")
+        .collect();
+
+    let mut source_counts: BTreeMap<String, usize> = BTreeMap::new();
+    if want_memory {
+        source_counts.insert("memory".to_string(), store.memories.len());
+    }
+    if want_docs {
+        source_counts.insert("docs".to_string(), store.documents.len());
+    }
+    let mut seen_canon: HashSet<&str> = HashSet::new();
+    let mut active_frefs: Vec<&FederatedRef> = Vec::new();
+    if want_all_tools || !specific_tools.is_empty() {
+        if want_all_tools {
+            for s in available_stores {
+                source_counts.entry(s.clone()).or_insert(0);
+            }
+        }
+        for s in &specific_tools {
+            source_counts.entry((*s).to_string()).or_insert(0);
+        }
+        for fref in live_refs
+            .into_iter()
+            .flat_map(|m| m.values())
+            .chain(store.federated_refs.values())
+        {
+            if !seen_canon.insert(fref.canonical_ref.as_str()) {
+                continue;
+            }
+            let src = fref.source_store.to_ascii_lowercase();
+            if want_all_tools || specific_tools.contains(src.as_str()) {
+                *source_counts.entry(src).or_insert(0) += 1;
+                active_frefs.push(fref);
+            }
+        }
+        if want_all_tools && source_counts.is_empty() {
+            source_counts.insert("all_tools".to_string(), 0);
+        }
+    }
+
+    let total_records: usize = source_counts.values().sum();
+    let read_list: String = source_counts
+        .iter()
+        .map(|(k, v)| format!("{k} ({v})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if total_records == 0 {
+        let hint = if !want_all_tools && specific_tools.is_empty() && !available_stores.is_empty() {
+            format!(
+                "retry with sources=[\"all_tools\"] to read project stores ({})",
+                available_stores.join(", ")
+            )
+        } else {
+            "store a memory with mnema_remember or check the project directory".to_string()
+        };
+        return format!("Read {read_list}; 0 matched before filters (0 records found) — {hint}.");
+    }
+
+    // Count how many records across the read sources match the query before filters, and
+    // which filters removed them.
+    let terms = extract_meaningful_query_terms(&query.query);
+    let q_nonempty = !query.query.trim().is_empty();
+    let req_room = query.room.as_deref().map(|r| resolve_room_alias(store, r));
+    let req_project = query
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "*");
+    let exclude_set: HashSet<&str> = query.exclude_ids.iter().map(String::as_str).collect();
+    let is_lexical = embedder.identity().starts_with("lexical-hash");
+
+    let mut matched_before_filters = 0usize;
+    let mut rm_deprecated = 0usize;
+    let mut rm_bitemporal = 0usize;
+    let mut rm_room = 0usize;
+    let mut rm_tags = 0usize;
+    let mut rm_project = 0usize;
+    let mut rm_exclude = 0usize;
+    let mut rm_strict = 0usize;
+
+    let matches_query_loose = |text: &str, tags: &[String]| -> bool {
+        if !q_nonempty {
+            return true;
+        }
+        if contains_any_meaningful_term(text, &terms) {
+            return true;
+        }
+        let f = fuzzy_score_document(&query.query, text, tags);
+        if f >= 0.25 {
+            return true;
+        }
+        if !is_lexical {
+            return true;
+        }
+        false
+    };
+
+    if want_memory {
+        for mem in store.memories.values() {
+            let ftext =
+                build_fuzzy_text(mem.room.as_deref().unwrap_or(""), &mem.content, &mem.tags);
+            if !matches_query_loose(&ftext, &mem.tags) {
+                continue;
+            }
+            matched_before_filters += 1;
+            if exclude_set.contains(mem.id.as_str()) {
+                rm_exclude += 1;
+            } else if !passes_bitemporal(mem, query.at_ms, query.valid_at_ms) {
+                if query.at_ms.is_none() && query.valid_at_ms.is_none() && mem.deprecated {
+                    rm_deprecated += 1;
+                } else {
+                    rm_bitemporal += 1;
+                }
+            } else if let Some(ref target_room) = req_room {
+                let mr = mem.room.as_deref().map(|r| resolve_room_alias(store, r));
+                if mr.as_deref() != Some(target_room.as_str()) {
+                    rm_room += 1;
+                } else if !tags_match(&mem.tags, &query.tags) {
+                    rm_tags += 1;
+                } else if req_project.is_some_and(|p| !memory_matches_project(mem, p)) {
+                    rm_project += 1;
+                } else if query.strict && !contains_all_exact_terms(&ftext, &terms) {
+                    rm_strict += 1;
+                }
+            } else if !tags_match(&mem.tags, &query.tags) {
+                rm_tags += 1;
+            } else if req_project.is_some_and(|p| !memory_matches_project(mem, p)) {
+                rm_project += 1;
+            } else if query.strict && !contains_all_exact_terms(&ftext, &terms) {
+                rm_strict += 1;
+            }
+        }
+    }
+
+    if want_docs {
+        for doc in store.documents.values() {
+            let ftext = build_fuzzy_text(&doc.title, &doc.content, &doc.tags);
+            if !matches_query_loose(&ftext, &doc.tags) {
+                continue;
+            }
+            matched_before_filters += 1;
+            if exclude_set.contains(doc.id.as_str()) {
+                rm_exclude += 1;
+            } else if query.at_ms.is_some_and(|at| doc.created_at_ms > at) {
+                rm_bitemporal += 1;
+            } else if req_room.as_ref().is_some_and(|r| {
+                doc.room
+                    .as_deref()
+                    .map(|dr| resolve_room_alias(store, dr))
+                    .as_deref()
+                    != Some(r.as_str())
+            }) {
+                rm_room += 1;
+            } else if !tags_match(&doc.tags, &query.tags) {
+                rm_tags += 1;
+            } else if query.strict && !contains_all_exact_terms(&ftext, &terms) {
+                rm_strict += 1;
+            }
+        }
+    }
+
+    for fref in active_frefs {
+        let ftext = build_fuzzy_text(&fref.title, &fref.content, &fref.tags);
+        if !matches_query_loose(&ftext, &fref.tags) {
+            continue;
+        }
+        matched_before_filters += 1;
+        if exclude_set.contains(fref.id.as_str()) {
+            rm_exclude += 1;
+        } else if req_project.is_some_and(|p| !fref.project.eq_ignore_ascii_case(p)) {
+            rm_project += 1;
+        } else if !tags_match(&fref.tags, &query.tags) {
+            rm_tags += 1;
+        } else if query.strict && !contains_all_exact_terms(&ftext, &terms) {
+            rm_strict += 1;
+        }
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+    let mut hint: Option<String> = None;
+    if rm_room > 0 {
+        reasons.push(format!("room ({rm_room})"));
+        hint.get_or_insert_with(|| "retry without room or call mnema_list".to_string());
+    }
+    if rm_tags > 0 {
+        reasons.push(format!("tags ({rm_tags})"));
+        hint.get_or_insert_with(|| "retry without tags filter".to_string());
+    }
+    if rm_project > 0 {
+        reasons.push(format!("project ({rm_project})"));
+        hint.get_or_insert_with(|| "retry with project=\"*\"".to_string());
+    }
+    if rm_bitemporal > 0 {
+        reasons.push(format!("at/valid_at ({rm_bitemporal})"));
+        hint.get_or_insert_with(|| "retry without at/valid_at to view current records".to_string());
+    }
+    if rm_deprecated > 0 {
+        reasons.push(format!("deprecated ({rm_deprecated})"));
+        hint.get_or_insert_with(|| {
+            "call mnema_list with include_deprecated=true or pass at".to_string()
+        });
+    }
+    if rm_strict > 0 {
+        reasons.push(format!("strict exact-word filter ({rm_strict})"));
+        hint.get_or_insert_with(|| {
+            "retry with strict=false or use exact words from the record".to_string()
+        });
+    }
+    if rm_exclude > 0 {
+        reasons.push(format!("exclude_ids ({rm_exclude})"));
+        hint.get_or_insert_with(|| "retry without exclude_ids".to_string());
+    }
+
+    if matched_before_filters > 0 && !reasons.is_empty() {
+        let next = hint.unwrap_or_else(|| "retry with broader filters".to_string());
+        format!(
+            "Read {read_list}; {matched_before_filters} matched before filters, removed by {} — {next}.",
+            reasons.join(", ")
+        )
+    } else if !want_all_tools && specific_tools.is_empty() && !available_stores.is_empty() {
+        format!(
+            "Read {read_list}; 0 matched before filters (all {total_records} records fell below the relevance floor) — retry with sources=[\"all_tools\"] to include project stores ({}) or call mnema_list.",
+            available_stores.join(", ")
+        )
+    } else {
+        format!(
+            "Read {read_list}; 0 matched before filters (all {total_records} records fell below the relevance floor) — try keywords from the record text or call mnema_list."
+        )
+    }
 }
 
 fn build_pre_boost_cache_key(
@@ -1538,11 +2068,14 @@ fn build_pre_boost_cache_key(
         h.update(b",");
     }
     h.update(b"\0");
-    h.update(&[match query.fuzzy {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    }]);
+    h.update(&[
+        match query.fuzzy {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        u8::from(query.strict),
+    ]);
     h.update(&effective_floor.to_bits().to_le_bytes());
     h.update(&query.at_ms.unwrap_or(i64::MIN).to_le_bytes());
     h.update(&query.valid_at_ms.unwrap_or(i64::MIN).to_le_bytes());
@@ -1932,5 +2465,64 @@ mod tests {
         );
         assert_eq!(packed.len(), 1);
         assert!(packed[0].content.len() <= 40);
+    }
+
+    #[test]
+    fn valid_at_alone_returns_superseded_memory_active_at_time() {
+        let mut snap = StoreSnapshot::default();
+        let mut old_policy = make_mem(
+            "policy-v1",
+            "Retry policy cap at most 3 times",
+            None,
+            &[],
+            1_000,
+            0.5,
+        );
+        old_policy.valid_from_ms = 1_000;
+        old_policy.deprecated = true;
+        old_policy.deprecated_at_ms = Some(5_000);
+        old_policy.valid_until_ms = Some(5_000);
+
+        let mut new_policy = make_mem(
+            "policy-v2",
+            "Retry policy cap at most 9 times",
+            None,
+            &[],
+            5_000,
+            0.5,
+        );
+        new_policy.valid_from_ms = 5_000;
+
+        snap.memories.insert("policy-v1".into(), old_policy);
+        snap.memories.insert("policy-v2".into(), new_policy);
+
+        let cfg = MnemaConfig::verbatim_default(PathBuf::from("/tmp/m"));
+        let mut engine = SearchEngine::new(Arc::new(LexicalHashEmbedder::new()), 25_000);
+
+        // valid_at alone at T1=3000 returns superseded v1!
+        let at_t1 = engine.recall(
+            &snap,
+            &cfg,
+            &RecallQuery {
+                query: "Retry policy cap".into(),
+                valid_at_ms: Some(3_000),
+                ..RecallQuery::default()
+            },
+        );
+        assert_eq!(at_t1.len(), 1);
+        assert_eq!(at_t1[0].id, "policy-v1");
+
+        // valid_at alone at T2=7000 returns v2!
+        let at_t2 = engine.recall(
+            &snap,
+            &cfg,
+            &RecallQuery {
+                query: "Retry policy cap".into(),
+                valid_at_ms: Some(7_000),
+                ..RecallQuery::default()
+            },
+        );
+        assert_eq!(at_t2.len(), 1);
+        assert_eq!(at_t2[0].id, "policy-v2");
     }
 }

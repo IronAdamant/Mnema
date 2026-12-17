@@ -501,13 +501,13 @@ fn f_g_p2_skill_propose_admin_gate_and_p4_capture_quarantine() {
             r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"mnema_capture","arguments":{{"action":"withdraw","batch_id":"{batch_id}"}}}}}}"#
         ))
         .unwrap();
-    assert!(w1.contains("\\\"withdrawn\\\": 1") || w1.contains("\"withdrawn\": 1"));
+    assert!(w1.contains("\\\"withdrawn\\\":1") || w1.contains("\"withdrawn\":1"));
     let w2 = mcp2
         .dispatch_line(&format!(
             r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"mnema_capture","arguments":{{"action":"withdraw","batch_id":"{batch_id}"}}}}}}"#
         ))
         .unwrap();
-    assert!(w2.contains("\\\"withdrawn\\\": 0") || w2.contains("\"withdrawn\": 0"));
+    assert!(w2.contains("\\\"withdrawn\\\":0") || w2.contains("\"withdrawn\":0"));
 }
 
 /// (h) Patch 8 dynamic `tools/list` strategy default + ReadOnly filtering + MCP admin policies + 4 resources.
@@ -524,7 +524,7 @@ fn h_patch8_dynamic_tools_list_and_mcp_policies() {
 
     let mcp_rw = MnemaMcpServer::open(cfg.clone(), Access::ReadWrite).unwrap();
 
-    // tools/list returns all 42 tools and dynamically sets strategy default = "fusion".
+    // tools/list returns all 38 primary tools (4 aliases off by default) and dynamically sets strategy default = "fusion".
     let list_raw = mcp_rw
         .dispatch_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
         .unwrap();
@@ -536,28 +536,64 @@ fn h_patch8_dynamic_tools_list_and_mcp_policies() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert_eq!(tools.len(), 42, "expected 42 non-overlapping Mnema tools");
+    assert_eq!(
+        tools.len(),
+        38,
+        "expected 38 primary Mnema tools with aliases off by default"
+    );
 
-    for tool_name in ["mnema_recall", "mnema_room_recall"] {
-        let tool = tools
-            .iter()
-            .find(|t| t.get("name").and_then(JsonValue::as_str) == Some(tool_name))
-            .unwrap();
-        let default_val = tool
-            .get("inputSchema")
-            .unwrap()
-            .get("properties")
-            .unwrap()
-            .get("strategy")
-            .unwrap()
-            .get("default")
-            .and_then(JsonValue::as_str);
-        assert_eq!(
-            default_val,
-            Some("fusion"),
-            "{tool_name} must dynamically embed cfg.default_strategy"
-        );
-    }
+    let recall_tool = tools
+        .iter()
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("mnema_recall"))
+        .unwrap();
+    let default_val = recall_tool
+        .get("inputSchema")
+        .unwrap()
+        .get("properties")
+        .unwrap()
+        .get("strategy")
+        .unwrap()
+        .get("default")
+        .and_then(JsonValue::as_str);
+    assert_eq!(
+        default_val,
+        Some("fusion"),
+        "mnema_recall must dynamically embed cfg.default_strategy"
+    );
+
+    // Calling folded alias when aliases group is off is refused; surface refusal names replacement.
+    let alias_denied = mcp_rw
+        .dispatch_line(
+            r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"mnema_search","arguments":{"query":"x"}}}"#,
+        )
+        .unwrap();
+    assert!(
+        alias_denied.contains("\"error\"") || alias_denied.contains("\"isError\":true"),
+        "expected alias refusal, got: {alias_denied}"
+    );
+    assert!(mcp_rw
+        .surface
+        .refusal("mnema_search")
+        .unwrap()
+        .contains("mnema_recall"));
+
+    // Enabling `all,aliases` exposes all 42 tools including `mnema_room_recall`.
+    let alias_surface = mnema::mcp_groups::ToolSurface::parse(Some("all,aliases"), None).unwrap();
+    let mcp_aliases =
+        MnemaMcpServer::open_with_surface(cfg.clone(), Access::ReadWrite, alias_surface).unwrap();
+    let alias_list_raw = mcp_aliases
+        .dispatch_line(r#"{"jsonrpc":"2.0","id":102,"method":"tools/list"}"#)
+        .unwrap();
+    let alias_tools = JsonValue::parse(&alias_list_raw)
+        .unwrap()
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(alias_tools, 42);
 
     // resources/list returns all 4 resources.
     let res_raw = mcp_rw
@@ -947,16 +983,54 @@ fn l_http_daemon_web_viewer_and_cli_e2e() {
     .unwrap();
     assert_eq!(st, 403);
 
-    // GET /health succeeds on loopback.
+    // Unauthenticated GET /health and GET /store and GET /export -> 401 (no endpoint is open).
     let (st, _, _) = http_request(&addr, "GET", "/health", &[], None).unwrap();
-    assert_eq!(st, 200);
-
-    // Unauthenticated GET /store -> 401.
+    assert_eq!(st, 401);
     let (st, _, _) = http_request(&addr, "GET", "/store", &[], None).unwrap();
+    assert_eq!(st, 401);
+    let (st, _, _) = http_request(&addr, "GET", "/export", &[], None).unwrap();
     assert_eq!(st, 401);
 
     let ro_auth = format!("Bearer {ro_tok}");
     let admin_auth = format!("Bearer {admin_tok}");
+
+    // Authenticated GET /health succeeds on loopback.
+    let (st, _, _) = http_request(
+        &addr,
+        "GET",
+        "/health",
+        &[("Authorization", ro_auth.as_str())],
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+
+    // Cross-site Origin and non-JSON Content-Type are refused even with an admin token!
+    let (st, _, _) = http_request(
+        &addr,
+        "POST",
+        "/remember",
+        &[
+            ("Authorization", admin_auth.as_str()),
+            ("Origin", "https://evil.example"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(br#"{"content":"csrf attempt"}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 403);
+    let (st, _, _) = http_request(
+        &addr,
+        "POST",
+        "/remember",
+        &[
+            ("Authorization", admin_auth.as_str()),
+            ("Content-Type", "text/plain"),
+        ],
+        Some(br#"{"content":"plain text attempt"}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 415);
 
     // ReadOnly token can read /store and /stats, but gets 403 on POST /remember!
     let (st, _, store_body) = http_request(
@@ -1297,7 +1371,7 @@ fn concurrent_mcp_servers_and_cli_share_home_without_lock_collision() {
     let rem_a = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"Quantum annealing calibration note alpha","room":"lab:a"}}}"#;
     let resp_a = srv_a.dispatch_line(rem_a).expect("remember A response");
     assert!(
-        resp_a.contains("Quantum annealing calibration note alpha"),
+        resp_a.contains("\\\"id\\\":") && resp_a.contains("lab:a"),
         "unexpected remember A response: {resp_a}"
     );
     assert!(
@@ -1315,14 +1389,14 @@ fn concurrent_mcp_servers_and_cli_share_home_without_lock_collision() {
     // Server B writes memory B -> Server A observes count=2 via recall and mnema://stats.
     let rem_b = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"Superconducting flux calibration note beta","room":"lab:b"}}}"#;
     let resp_b = srv_b.dispatch_line(rem_b).expect("remember B response");
-    assert!(resp_b.contains("Superconducting flux calibration note beta"));
+    assert!(resp_b.contains("\\\"id\\\":") && resp_b.contains("lab:b"));
     assert!(!home.join("store.lock").exists());
 
     let stats_a =
         r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"mnema://stats"}}"#;
     let resp_stats_a = srv_a.dispatch_line(stats_a).expect("stats A response");
     assert!(
-        resp_stats_a.contains("\\\"memories\\\": 2") || resp_stats_a.contains("\"memories\": 2"),
+        resp_stats_a.contains("\\\"memories\\\":2") || resp_stats_a.contains("\"memories\":2"),
         "Server A mnema://stats must refresh to 2 memories: {resp_stats_a}"
     );
 
@@ -1396,7 +1470,7 @@ fn concurrent_mcp_servers_and_cli_share_home_without_lock_collision() {
     line1.clear();
     out1.read_line(&mut line1).unwrap();
     assert!(
-        line1.contains("Subprocess one durable handoff memory"),
+        line1.contains("\\\"id\\\":") && !line1.contains("\"isError\":true"),
         "p1 remember failed: {line1}"
     );
 

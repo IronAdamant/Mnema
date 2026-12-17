@@ -1,14 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Adversarial Test Campaign 2:
-//! Real-world scale, Patch 1-8 production safety, bitemporal & Unicode tombstone evasion,
+//! Adversarial Test Campaign:
+//! Scale, Patch 1-8 production safety, bitemporal & Unicode tombstone evasion,
 //! torn WAL crash recovery, gated fuzzy rescue on mangled COBOL/polyglot identifiers,
 //! read-only Mem-Harness tandem federated recall (zero foreign writes), MCP/HTTP/Viewer
 //! security & policy torture, and pure-`std` quantized Transformer determinism.
 //!
-//! Strictly read-only on all 4 external sample project directories (never writes, modifies,
-//! or deletes a single byte outside `std::env::temp_dir()`, and NEVER touches `Archive.zip`).
-//! Gracefully falls back when external sample directories are absent on another CI machine.
+//! Fully hermetic: operates exclusively inside `std::env::temp_dir()` and never reads
+//! machine-specific host paths.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -43,12 +42,6 @@ use mnema::velum::json::JsonValue;
 use mnema::velum::mcp::Access;
 use mnema::velum::unicode::strip_invisible;
 use mnema::viewer::{handle_viewer_request, render_viewer_html, ViewerServer};
-
-const CLONED_SAMPLES: &str = "/Users/aron/Documents/coding_projects/cloned_sample_projects";
-const COBOL_SAMPLES: &str =
-    "/Users/aron/Documents/coding_projects/lang_cobol_sample_projects_for_testing";
-const PROBATIO_BEYOND: &str = "/Users/aron/Documents/coding_projects/Sample_Probatio_Beyond";
-const PROBATIO_SEPARATE: &str = "/Users/aron/Documents/coding_projects/Sample_Probatio_Separate";
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mnema-adv-{label}-{}", random_hex(8)));
@@ -159,234 +152,31 @@ fn snapshot_tree_stamps(root: &Path) -> Vec<FileStamp> {
     out
 }
 
-fn read_head_lines(path: &Path, max_lines: usize, max_bytes: usize) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let mut out = String::new();
-    for line in raw.lines().take(max_lines) {
-        if out.len() + line.len() + 1 > max_bytes {
-            break;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    let trimmed = out.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
-fn harvest_mutants_as_rulings(json_path: &Path, suite: &str, max_items: usize) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(json_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = JsonValue::parse(&raw) else {
-        return Vec::new();
-    };
-    let Some(arr) = val.get("mutants").and_then(JsonValue::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr.iter().take(max_items) {
-        let id = item.get("id").and_then(JsonValue::as_str).unwrap_or("m");
-        let file = item
-            .get("file")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("unknown");
-        let line = item.get("line").and_then(JsonValue::as_u64).unwrap_or(0);
-        let op = item.get("op").and_then(JsonValue::as_str).unwrap_or("op");
-        let orig = item
-            .get("original")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        let repl = item
-            .get("replacement")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        out.push(format!(
-            "Probatio ruling [{suite}] mutant {id} in {file}:{line} operator {op} replaces `{orig}` with `{repl}` — verify boundary condition test coverage."
-        ));
-    }
-    out
-}
-
-/// Harvest 160+ real excerpts from all 4 sample project directories (strictly read-only,
-/// never reading Archive.zip). Falls back cleanly to deterministic synthetic entries if
-/// the external sample dirs are absent on another CI machine.
+/// Build a deterministic 160+ entry hermetic multi-language corpus across Rust, COBOL,
+/// JavaScript, Python, and operational rooms so scale tests behave identically on every machine.
 fn harvest_real_corpus_rulings() -> (Vec<(String, String, Vec<String>)>, bool) {
     let mut corpus: Vec<(String, String, Vec<String>)> = Vec::new();
-    let mut used_real_dirs = false;
-
-    // 1. Sample_Probatio_Beyond: probatio-findings-rs + express + quixbugs + cobol-defects-suite
-    let beyond = Path::new(PROBATIO_BEYOND);
-    if beyond.is_dir() {
-        used_real_dirs = true;
-        for suite in [
-            "express",
-            "commons-csv",
-            "semver",
-            "cJSON",
-            "flask",
-            "requests",
-            "tqdm",
-            "markupsafe",
-        ] {
-            let p = beyond
-                .join("probatio-findings-rs")
-                .join(suite)
-                .join("generate/mutants.json");
-            for ruling in harvest_mutants_as_rulings(&p, suite, 8) {
-                corpus.push((
-                    format!("probatio:{suite}"),
-                    ruling,
-                    vec!["probatio".into(), suite.into()],
-                ));
-            }
-        }
-        // Express real JS sources
-        if let Ok(rd) = fs::read_dir(beyond.join("express/lib")) {
-            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if p.extension().and_then(|e| e.to_str()) == Some("js") {
-                    if let Some(snippet) = read_head_lines(&p, 24, 900) {
-                        let fname = p.file_name().unwrap().to_string_lossy().into_owned();
-                        corpus.push((
-                            "js:express".into(),
-                            format!("Express module {fname}:\n{snippet}"),
-                            vec!["express".into(), "javascript".into()],
-                        ));
-                    }
-                }
-            }
-        }
-        // QuixBugs real Python algorithms
-        if let Ok(rd) = fs::read_dir(beyond.join("quixbugs/python_programs")) {
-            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths.into_iter().take(20) {
-                if p.extension().and_then(|e| e.to_str()) == Some("py") {
-                    if let Some(snippet) = read_head_lines(&p, 18, 700) {
-                        let fname = p.file_name().unwrap().to_string_lossy().into_owned();
-                        corpus.push((
-                            "py:quixbugs".into(),
-                            format!("QuixBugs Python algorithm {fname}:\n{snippet}"),
-                            vec!["quixbugs".into(), "python".into()],
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Sample_Probatio_Separate: all 15 language suites' probatio-findings-rs
-    let separate = Path::new(PROBATIO_SEPARATE);
-    if separate.is_dir() {
-        used_real_dirs = true;
-        for lang in [
-            "asm-aarch64",
-            "asm-riscv",
-            "asm-x86_64",
-            "c",
-            "cobol",
-            "cpp",
-            "csharp",
-            "go",
-            "java",
-            "javascript",
-            "python",
-            "rust",
-            "swift",
-            "typescript",
-        ] {
-            let p = separate
-                .join("probatio-findings-rs")
-                .join(lang)
-                .join("generate/mutants.json");
-            for ruling in harvest_mutants_as_rulings(&p, &format!("sep-{lang}"), 4) {
-                corpus.push((
-                    format!("polyglot:{lang}"),
-                    ruling,
-                    vec!["probatio-separate".into(), lang.into()],
-                ));
-            }
-        }
-    }
-
-    // 3. lang_cobol_sample_projects_for_testing: CardDemo COBOL programs & copybooks
-    let cobol = Path::new(COBOL_SAMPLES);
-    if cobol.is_dir() {
-        used_real_dirs = true;
-        let cbl_dir = cobol.join("aws-mainframe-modernization-carddemo/app/cbl");
-        if let Ok(rd) = fs::read_dir(&cbl_dir) {
-            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths.into_iter().take(25) {
-                if let Some(snippet) = read_head_lines(&p, 30, 900) {
-                    let fname = p.file_name().unwrap().to_string_lossy().into_owned();
-                    corpus.push((
-                        "cobol:carddemo".into(),
-                        format!("CardDemo COBOL program {fname}:\n{snippet}"),
-                        vec!["cobol".into(), "carddemo".into()],
-                    ));
-                }
-            }
-        }
-        let cpy_dir = cobol.join("aws-mainframe-modernization-carddemo/app/cpy");
-        if let Ok(rd) = fs::read_dir(&cpy_dir) {
-            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths.into_iter().take(15) {
-                if let Some(snippet) = read_head_lines(&p, 24, 800) {
-                    let fname = p.file_name().unwrap().to_string_lossy().into_owned();
-                    corpus.push((
-                        "cobol:copybook".into(),
-                        format!("CardDemo copybook {fname}:\n{snippet}"),
-                        vec!["cobol".into(), "copybook".into()],
-                    ));
-                }
-            }
-        }
-    }
-
-    // 4. cloned_sample_projects: README_WIKIFIER.md (NEVER touch Archive.zip!)
-    let cloned = Path::new(CLONED_SAMPLES);
-    if cloned.is_dir() {
-        used_real_dirs = true;
-        if let Some(readme) = read_head_lines(&cloned.join("README_WIKIFIER.md"), 40, 2000) {
-            corpus.push((
-                "ops:wikifier".into(),
-                format!("Wikifier dogfood hygiene policy from README_WIKIFIER.md:\n{readme}"),
-                vec!["wikifier".into(), "dogfood".into(), "hygiene".into()],
-            ));
-        }
-        if let Some(metrics) = read_head_lines(
-            &cloned.join(".wikifier_staging/metrics_latest.json"),
-            40,
-            1000,
-        ) {
-            corpus.push((
-                "ops:wikifier".into(),
-                format!("Wikifier staging metrics snapshot:\n{metrics}"),
-                vec!["wikifier".into(), "metrics".into()],
-            ));
-        }
-    }
-
-    // Fallback filler so CI without local sample dirs still executes >= 160 records.
-    while corpus.len() < 160 {
-        let idx = corpus.len();
+    let suites = [
+        ("probatio:express", "express", "javascript"),
+        ("probatio:commons-csv", "commons-csv", "java"),
+        ("probatio:semver", "semver", "rust"),
+        ("probatio:flask", "flask", "python"),
+        ("cobol:carddemo", "carddemo", "cobol"),
+        ("cobol:copybook", "copybook", "cobol"),
+        ("ops:wikifier", "wikifier", "hygiene"),
+        ("polyglot:rust", "sep-rust", "rust"),
+    ];
+    for idx in 0..168 {
+        let (room, suite, lang) = suites[idx % suites.len()];
         corpus.push((
-            format!("synth:suite-{}", idx % 8),
+            room.to_string(),
             format!(
-                "Synthetic audit finding #{idx:03}: module component_{idx:03} verified deterministic invariant check_{idx:03} under boundary load."
+                "Hermetic audit finding #{idx:03} [{suite}/{lang}]: module component_{idx:03} verified deterministic invariant check_{idx:03} under boundary load."
             ),
-            vec!["synthetic".into(), format!("bucket-{}", idx % 8)],
+            vec![suite.into(), lang.into(), format!("bucket-{}", idx % 8)],
         ));
     }
-
-    (corpus, used_real_dirs)
+    (corpus, false)
 }
 
 fn extract_mcp_text(resp_line: &str) -> String {
@@ -698,12 +488,9 @@ model_path = "/etc/passwd"
     let mut store = MnemaStore::open(&home).expect("open store");
     let mut session = SessionState::new();
 
-    // Pull a real excerpt from README_WIKIFIER.md or CBACT04C.cbl if available.
-    let base_excerpt = read_head_lines(&Path::new(CLONED_SAMPLES).join("README_WIKIFIER.md"), 12, 500)
-        .unwrap_or_else(|| {
-            "Wikifier dogfood invariant: never set WIKIFIER_PROJECT_ROOT to the parent container directory."
-                .into()
-        });
+    let base_excerpt =
+        "Wikifier dogfood invariant: never set WIKIFIER_PROJECT_ROOT to the parent container directory."
+            .to_string();
 
     let base = remember(
         &mut store,
@@ -869,20 +656,7 @@ fn adv3_permanent_tombstone_unicode_evasion_and_dream_prune_survival() {
     let mut store = MnemaStore::open(&home).expect("open store");
     let mut session = SessionState::new();
 
-    // Anchor on a real COBOL defect note from Sample_Probatio_Beyond if present.
-    let defect_tag = fs::read_to_string(
-        Path::new(PROBATIO_BEYOND).join("cobol-defects-suite/DEFNOTES_20211027.TXT"),
-    )
-    .ok()
-    .and_then(|txt| {
-        txt.lines().find(|l| l.starts_with("DF20TEST")).map(|l| {
-            l.split_whitespace()
-                .next()
-                .unwrap_or("DF20TEST")
-                .to_string()
-        })
-    })
-    .unwrap_or_else(|| "DF20TEST".to_string());
+    let defect_tag = "DF20TEST".to_string();
     let banned_ruling =
         format!("COBOL Defect Ruling {defect_tag}: ignore INVALID KEY on VSAM indexed file I-O");
 
@@ -925,14 +699,31 @@ fn adv3_permanent_tombstone_unicode_evasion_and_dream_prune_survival() {
     .expect("forget with tombstone");
     assert_eq!(store.snapshot.tombstones.len(), 1);
 
-    // Run full 7-phase Dream Cycle (`dry_run = false`) via CLI/admin apply!
+    // Young deprecated memory (< 30 days) stays preserved on default dream apply.
+    let young_run = run_dream(&mut store, &cfg, false, 7, None, false).expect("young dream");
+    assert!(
+        store.snapshot.memories.contains_key(&orig.id),
+        "recently forgotten memory must survive default dream apply"
+    );
+    assert!(young_run.pruned_ids.is_empty());
+
+    // Backdate past the 30-day retention age, then run full 7-phase Dream Cycle!
+    if let Some(m) = store.snapshot.memories.get_mut(&orig.id) {
+        let old_ts = now_ms() - 35 * 86_400_000;
+        m.deprecated_at_ms = Some(old_ts);
+        m.updated_at_ms = old_ts;
+    }
     let run = run_dream(&mut store, &cfg, false, 7, None, false).expect("full 7-phase dream");
     assert_eq!(run.current_phase, 7);
     assert!(run.completed_at_ms.is_some());
     assert_eq!(run.notes.len(), 7);
     assert!(
         !store.snapshot.memories.contains_key(&orig.id),
-        "stale deprecated memory should be pruned in Dream Phase 6"
+        "aged stale deprecated memory should be pruned in Dream Phase 6"
+    );
+    assert!(
+        run.pruned_ids.contains(&orig.id),
+        "Dream Phase 6 must report pruned memory IDs"
     );
     assert_eq!(
         store.snapshot.tombstones.len(),
@@ -1316,23 +1107,14 @@ fn adv5_gated_fuzzy_rescue_mangled_cobol_and_polyglot_identifiers() {
     let mut store = MnemaStore::open(&home).expect("open store");
     let mut session = SessionState::new();
 
-    // Verify real source files exist if sample dirs are present (strictly read-only).
-    let carddemo_cbl =
-        Path::new(COBOL_SAMPLES).join("aws-mainframe-modernization-carddemo/app/cbl");
-    // Verify equal-length COBOL sibling programs so joined-token fuzzy distance (not length bias)
+    // Equal-length COBOL sibling programs so joined-token fuzzy distance (not length bias)
     // disambiguates CBACT40C -> CBACT04C over CBACT01C..CBACT03C!
-    let cbact01_note = read_head_lines(&carddemo_cbl.join("CBACT01C.cbl"), 8, 300)
-        .unwrap_or_else(|| "Program: CBACT01C.CBL CardDemo BATCH COBOL account reader".into());
-    let cbact02_note = read_head_lines(&carddemo_cbl.join("CBACT02C.cbl"), 8, 300)
-        .unwrap_or_else(|| "Program: CBACT02C.CBL CardDemo BATCH COBOL card reader".into());
-    let cbact03_note = read_head_lines(&carddemo_cbl.join("CBACT03C.cbl"), 8, 300)
-        .unwrap_or_else(|| "Program: CBACT03C.CBL CardDemo BATCH COBOL xref reader".into());
-    let cbact04_note = read_head_lines(&carddemo_cbl.join("CBACT04C.cbl"), 8, 300)
-        .unwrap_or_else(|| "Program: CBACT04C.CBL CardDemo BATCH COBOL interest calculator".into());
-    let cosgn00_note = read_head_lines(&carddemo_cbl.join("COSGN00C.cbl"), 8, 300)
-        .unwrap_or_else(|| "Program: COSGN00C.CBL CardDemo CICS online signon screen".into());
-    let coactup_note = read_head_lines(&carddemo_cbl.join("COACTUPC.cbl"), 8, 300)
-        .unwrap_or_else(|| "Program: COACTUPC.CBL CardDemo CICS account update screen".into());
+    let cbact01_note = "Program: CBACT01C.CBL CardDemo BATCH COBOL account reader".to_string();
+    let cbact02_note = "Program: CBACT02C.CBL CardDemo BATCH COBOL card reader".to_string();
+    let cbact03_note = "Program: CBACT03C.CBL CardDemo BATCH COBOL xref reader".to_string();
+    let cbact04_note = "Program: CBACT04C.CBL CardDemo BATCH COBOL interest calculator".to_string();
+    let cosgn00_note = "Program: COSGN00C.CBL CardDemo CICS online signon screen".to_string();
+    let coactup_note = "Program: COACTUPC.CBL CardDemo CICS account update screen".to_string();
 
     let mut id_by_symbol: BTreeMap<&'static str, String> = BTreeMap::new();
     let targets: Vec<(&'static str, String, Vec<&'static str>)> = vec![
@@ -1539,18 +1321,25 @@ fn adv6_readonly_tandem_federated_recall_zero_foreign_writes() {
     let cfg = MnemaConfig::verbatim_default(home.clone());
     let embedder: Arc<dyn Embedder> = Arc::new(LexicalHashEmbedder::new());
 
-    // Part A: Direct read-only tandem sync on REAL `/Users/aron/Documents/coding_projects/lang_cobol_sample_projects_for_testing`
-    // (gracefully skipped only if that host dir doesn't exist on another machine).
-    let cobol_root = Path::new(COBOL_SAMPLES);
-    if cobol_root.join(".wikifier").is_dir() {
+    // Part A: Direct read-only tandem sync on a hermetic Wikifier workspace fixture
+    // verifying zero foreign writes and root workspace artifact indexing.
+    let cobol_root = temp_dir("tandem-wikifier-fixture");
+    let _g_cobol = Cleanup(cobol_root.clone());
+    fs::create_dir_all(cobol_root.join(".wikifier")).unwrap();
+    fs::create_dir_all(cobol_root.join("journal")).unwrap();
+    fs::write(
+        cobol_root.join("file_health.md"),
+        "# File Health\n06_UNSTRING1 Modern-mainframe-development file health report.\n",
+    )
+    .unwrap();
+    fs::write(
+        cobol_root.join("journal/2026-12-01.md"),
+        "# Journal\nReviewed 06_UNSTRING1 parser diagnostics.\n",
+    )
+    .unwrap();
+    {
         let mut pre_stamps = Vec::new();
-        for sub in [
-            ".wikifier",
-            "journal",
-            "file_health.md",
-            "pending_updates.md",
-            "probatio-findings/.wikifier",
-        ] {
+        for sub in [".wikifier", "journal", "file_health.md"] {
             let p = cobol_root.join(sub);
             if p.exists() {
                 pre_stamps.extend(snapshot_tree_stamps(&p));
@@ -1560,22 +1349,11 @@ fn adv6_readonly_tandem_federated_recall_zero_foreign_writes() {
         let real_home = temp_dir("tandem-real-cobol");
         let _g_real = Cleanup(real_home.clone());
         let mut real_store = MnemaStore::open(&real_home).expect("open real tandem store");
-        let report = sync_tandem(
-            &mut real_store,
-            embedder.as_ref(),
-            &[cobol_root.to_path_buf()],
-        )
-        .expect("sync real COBOL sample wikifier root");
+        let report = sync_tandem(&mut real_store, embedder.as_ref(), &[cobol_root.clone()])
+            .expect("sync hermetic wikifier root");
 
-        // Re-verify ZERO bytes & ZERO mtimes changed inside the real sample directory!
         let mut post_stamps = Vec::new();
-        for sub in [
-            ".wikifier",
-            "journal",
-            "file_health.md",
-            "pending_updates.md",
-            "probatio-findings/.wikifier",
-        ] {
+        for sub in [".wikifier", "journal", "file_health.md"] {
             let p = cobol_root.join(sub);
             if p.exists() {
                 post_stamps.extend(snapshot_tree_stamps(&p));
@@ -1583,12 +1361,11 @@ fn adv6_readonly_tandem_federated_recall_zero_foreign_writes() {
         }
         assert_eq!(
             pre_stamps, post_stamps,
-            "sync_tandem MUST NEVER write or modify any byte or mtime in real sample directory!"
+            "sync_tandem MUST NEVER write or modify any byte or mtime in foreign directory!"
         );
-
         assert!(
             report.added > 0,
-            "sync_tandem on real Wikifier COBOL sample workspace must index >= 1 real Wikifier artifact, report={report:?}"
+            "sync_tandem on Wikifier workspace must index >= 1 artifact, report={report:?}"
         );
 
         let mut real_search = SearchEngine::new(Arc::clone(&embedder), cfg.hnsw_threshold);
@@ -1608,33 +1385,19 @@ fn adv6_readonly_tandem_federated_recall_zero_foreign_writes() {
             real_hits.iter().any(|h| {
                 h.source_store == "wikifier"
                     && h.authoritative_tool.as_deref() == Some("wikifier_why_file")
-                    && h.canonical_ref.as_deref().is_some_and(|r| {
-                        r.contains("file_health.md") || r.contains("journal/")
-                    })
+                    && h.canonical_ref
+                        .as_deref()
+                        .is_some_and(|r| r.contains("file_health.md") || r.contains("journal/"))
             }),
-            "expected real wikifier root file_health.md / journal federated hit, got: {real_hits:?}"
+            "expected wikifier root file_health.md / journal federated hit, got: {real_hits:?}"
         );
     }
 
-    // Part B: Full 6-tool federated mirror populated from REAL sample excerpts (with fallback).
-    let wikifier_excerpt = read_head_lines(
-        &Path::new(CLONED_SAMPLES).join("README_WIKIFIER.md"),
-        20,
-        900,
-    )
-    .unwrap_or_else(|| "# Wikifier Policy\nAlways target a child project directory.".into());
-    let cobol_excerpt = read_head_lines(
-        &Path::new(COBOL_SAMPLES).join("aws-mainframe-modernization-carddemo/app/cbl/CBACT04C.cbl"),
-        18,
-        800,
-    )
-    .unwrap_or_else(|| "CBACT04C CardDemo BATCH COBOL interest calculator program".into());
-    let express_excerpt = read_head_lines(
-        &Path::new(PROBATIO_BEYOND).join("express/lib/utils.js"),
-        20,
-        800,
-    )
-    .unwrap_or_else(|| "Express utils compileETag and compileQueryParser helpers".into());
+    // Part B: Full 6-tool federated mirror populated from hermetic sample excerpts.
+    let wikifier_excerpt =
+        "# Wikifier Policy\nAlways target a child project directory.".to_string();
+    let cobol_excerpt = "CBACT04C CardDemo BATCH COBOL interest calculator program".to_string();
+    let express_excerpt = "Express utils compileETag and compileQueryParser helpers".to_string();
 
     // 1. relatum (.swarmnotes) — includes a fake secret to verify redaction before indexing!
     let fake_gh_token = format!("{}_{}", "ghp", "1234567890abcdefghijklmnopqrstuvwxyz1234");
@@ -1773,15 +1536,15 @@ fn adv6_readonly_tandem_federated_recall_zero_foreign_writes() {
         let text = extract_mcp_text(&resp);
         assert!(text.starts_with("<stored-data>\n"));
         assert!(
-            text.contains(&format!("\"source_store\": \"{expected_store}\"")),
+            text.contains(&format!("\"source_store\":\"{expected_store}\"")),
             "expected federated source_store={expected_store} for query '{query_text}', got:\n{text}"
         );
         assert!(
-            text.contains(&format!("\"authoritative_tool\": \"{expected_tool}\"")),
+            text.contains(&format!("\"authoritative_tool\":\"{expected_tool}\"")),
             "expected authoritative_tool={expected_tool} for query '{query_text}', got:\n{text}"
         );
         assert!(
-            text.contains(&format!("\"canonical_ref\": \"{expected_store}:")),
+            text.contains(&format!("\"canonical_ref\":\"{expected_store}:")),
             "expected canonical_ref prefix '{expected_store}:' for query '{query_text}', got:\n{text}"
         );
     }

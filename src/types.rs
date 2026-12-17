@@ -286,6 +286,7 @@ pub struct AdminPolicyConfig {
     pub allow_mcp_bulk_delete: bool,
     pub allow_mcp_skill_approve: bool,
     pub backup_max_age_days: u64,
+    pub prune_min_age_days: u64,
     pub capture_staging_room: String,
 }
 
@@ -296,6 +297,7 @@ impl Default for AdminPolicyConfig {
             allow_mcp_bulk_delete: false,
             allow_mcp_skill_approve: false,
             backup_max_age_days: 7,
+            prune_min_age_days: 30,
             capture_staging_room: "capture:inbox".to_string(),
         }
     }
@@ -580,6 +582,7 @@ pub struct MaintenanceRun {
     pub current_phase: u8,
     pub slices_completed: u32,
     pub notes: Vec<String>,
+    pub pruned_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

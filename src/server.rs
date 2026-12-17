@@ -8,7 +8,6 @@
 //!   starving the server or holding the store mutex during embedding computation.
 //! - Store identity endpoint (`GET /store`) enabling CLI auto-proxy verification.
 
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -20,13 +19,14 @@ use crate::config::MnemaConfig;
 use crate::dream::run_dream;
 use crate::embedder::{build_embedder, Embedder};
 use crate::graph::{link_atlas, link_doc, link_memories, related_walk};
-use crate::memory::{list_memories, remember, MemoryError, RememberRequest, SessionState};
+use crate::memory::{list_memories, remember, MemoryError, SessionState};
 use crate::search::SearchEngine;
+use crate::serve_auth::{
+    check_csrf_and_host, check_json_content_type, ensure_serve_auth, is_loopback_bind,
+};
 use crate::store::MnemaStore;
 use crate::tandem::{default_scan_roots, sync_tandem};
-use crate::types::{
-    AuthorType, EdgeType, LinkInput, MemoryType, RecallQuery, RecallStrategy, SourceType, TrustTier,
-};
+use crate::types::EdgeType;
 use crate::velum::http::{
     AuthConfig, AuthLevel, HttpRequest, HttpResponse, HttpServer, ServerConfig,
 };
@@ -133,31 +133,39 @@ pub struct DaemonState {
     pub embedder: Arc<dyn Embedder>,
     pub embed_gate: Arc<EmbedGate>,
     pub embed_acquire_timeout: Duration,
-    auth_required: bool,
+    loopback_only: bool,
     engine: Mutex<LockedEngine>,
 }
 
 impl DaemonState {
-    /// Initializes daemon state, performs pre-lock embedder warmup BEFORE opening/locking
-    /// the store, and constructs the 2-permit [`EmbedGate`].
-    pub fn open(config: MnemaConfig) -> Result<Arc<Self>, String> {
+    /// Initializes daemon state, enforces mandatory auth configuration, performs pre-lock
+    /// embedder warmup BEFORE opening/locking the store, and constructs the 2-permit [`EmbedGate`].
+    pub fn open(mut config: MnemaConfig) -> Result<Arc<Self>, String> {
+        let bind_addr = config.server_bind.clone();
+        let resolved_auth = ensure_serve_auth(&mut config, &bind_addr)?;
+        if let Some(ref path) = resolved_auth.generated_token_path {
+            eprintln!(
+                "mnema-serve: using auth token stored at {} (pass as Authorization: Bearer <token>)",
+                path.display()
+            );
+        }
+        let loopback_only = is_loopback_bind(&bind_addr);
+
         let embedder = build_embedder(&config);
         // Pre-lock embedding warmup (never holds the store mutex).
         let _ = embedder.embed("mnema daemon warmup");
 
-        let store = MnemaStore::open(&config.home_dir)?;
+        let store = MnemaStore::open_with_role(&config.home_dir, "mnema-serve")?;
         let mut search = SearchEngine::new(Arc::clone(&embedder), config.hnsw_threshold);
         search.reindex(&store.snapshot);
-
-        let auth_required =
-            config.admin_token_sha256.is_some() || config.readonly_token_sha256.is_some();
+        let _ = search.verify_or_rebuild_keys_sidecar(&config.home_dir, &store.snapshot, false);
 
         Ok(Arc::new(Self {
             config,
             embedder,
             embed_gate: EmbedGate::new(DEFAULT_EMBED_PERMITS),
             embed_acquire_timeout: Duration::from_millis(50),
-            auth_required,
+            loopback_only,
             engine: Mutex::new(LockedEngine {
                 store,
                 search,
@@ -168,26 +176,28 @@ impl DaemonState {
 
     /// Initializes daemon state with a custom embedder and gate timeout (useful for tests).
     pub fn open_with_embedder(
-        config: MnemaConfig,
+        mut config: MnemaConfig,
         embedder: Arc<dyn Embedder>,
         embed_acquire_timeout: Duration,
     ) -> Result<Arc<Self>, String> {
+        let bind_addr = config.server_bind.clone();
+        ensure_serve_auth(&mut config, &bind_addr)?;
+        let loopback_only = is_loopback_bind(&bind_addr);
+
         // Pre-lock embedding warmup.
         let _ = embedder.embed("mnema daemon warmup");
 
-        let store = MnemaStore::open(&config.home_dir)?;
+        let store = MnemaStore::open_with_role(&config.home_dir, "mnema-serve")?;
         let mut search = SearchEngine::new(Arc::clone(&embedder), config.hnsw_threshold);
         search.reindex(&store.snapshot);
-
-        let auth_required =
-            config.admin_token_sha256.is_some() || config.readonly_token_sha256.is_some();
+        let _ = search.verify_or_rebuild_keys_sidecar(&config.home_dir, &store.snapshot, false);
 
         Ok(Arc::new(Self {
             config,
             embedder,
             embed_gate: EmbedGate::new(DEFAULT_EMBED_PERMITS),
             embed_acquire_timeout,
-            auth_required,
+            loopback_only,
             engine: Mutex::new(LockedEngine {
                 store,
                 search,
@@ -198,8 +208,16 @@ impl DaemonState {
 
     /// Dispatch a single HTTP request against the daemon state.
     pub fn handle_request(&self, req: &HttpRequest, auth: AuthLevel) -> HttpResponse {
+        if let Some(resp) = check_csrf_and_host(req, self.loopback_only) {
+            return resp;
+        }
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => self.handle_health(),
+            ("GET", "/health") => {
+                if let Some(resp) = self.require_read(auth) {
+                    return resp;
+                }
+                self.handle_health()
+            }
             ("GET", "/store") => {
                 if let Some(resp) = self.require_read(auth) {
                     return resp;
@@ -216,6 +234,9 @@ impl DaemonState {
                 if let Some(resp) = self.require_write(auth) {
                     return resp;
                 }
+                if let Some(resp) = check_json_content_type(req) {
+                    return resp;
+                }
                 self.handle_remember(req)
             }
             ("POST", "/recall") => {
@@ -226,6 +247,9 @@ impl DaemonState {
             }
             ("POST", "/link") => {
                 if let Some(resp) = self.require_write(auth) {
+                    return resp;
+                }
+                if let Some(resp) = check_json_content_type(req) {
                     return resp;
                 }
                 self.handle_link(req)
@@ -252,10 +276,16 @@ impl DaemonState {
                 if let Some(resp) = self.require_write(auth) {
                     return resp;
                 }
+                if let Some(resp) = check_json_content_type(req) {
+                    return resp;
+                }
                 self.handle_tandem_sync(req)
             }
             ("POST", "/dream") => {
                 if let Some(resp) = self.require_write(auth) {
+                    return resp;
+                }
+                if let Some(resp) = check_json_content_type(req) {
                     return resp;
                 }
                 self.handle_dream(req, auth)
@@ -266,14 +296,16 @@ impl DaemonState {
                 }
                 self.handle_export()
             }
-            _ => HttpResponse::error_json(404, "not_found", "unknown mnema-serve endpoint"),
+            _ => {
+                if let Some(resp) = self.require_read(auth) {
+                    return resp;
+                }
+                HttpResponse::error_json(404, "not_found", "unknown mnema-serve endpoint")
+            }
         }
     }
 
     fn require_read(&self, auth: AuthLevel) -> Option<HttpResponse> {
-        if !self.auth_required {
-            return None;
-        }
         match auth {
             AuthLevel::Admin | AuthLevel::ReadOnly => None,
             AuthLevel::Public => Some(HttpResponse::error_json(
@@ -285,9 +317,6 @@ impl DaemonState {
     }
 
     fn require_write(&self, auth: AuthLevel) -> Option<HttpResponse> {
-        if !self.auth_required {
-            return None;
-        }
         match auth {
             AuthLevel::Admin => None,
             AuthLevel::ReadOnly => Some(HttpResponse::error_json(
@@ -426,7 +455,7 @@ impl DaemonState {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        let rem_req = match parse_remember_request(&body) {
+        let rem_req = match crate::mcp_validate::parse_remember_request_strict(&body, false) {
             Ok(r) => r,
             Err(msg) => return HttpResponse::error_json(400, "invalid_input", &msg),
         };
@@ -461,6 +490,11 @@ impl DaemonState {
         ) {
             Ok(rec) => {
                 search.reindex(&store.snapshot);
+                let _ = search.verify_or_rebuild_keys_sidecar(
+                    &self.config.home_dir,
+                    &store.snapshot,
+                    false,
+                );
                 HttpResponse::json(201, &rec.to_json())
             }
             Err(err) => memory_error_response(&err),
@@ -472,8 +506,12 @@ impl DaemonState {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        let query = match parse_recall_query(&body, &self.config) {
-            Ok(q) => q,
+        let (query, explicit_sources) = match crate::mcp_validate::parse_recall_query_strict(
+            &body,
+            &self.config,
+            "POST /recall",
+        ) {
+            Ok(parsed) => parsed,
             Err(msg) => return HttpResponse::error_json(400, "invalid_input", &msg),
         };
 
@@ -505,17 +543,29 @@ impl DaemonState {
         if let Some(ref sid) = query.session_id {
             session.record_recall(sid);
         }
-        let hits = search.recall(&store.snapshot, &self.config, &query);
-        let hits_json: Vec<JsonValue> = hits.iter().map(|h| h.to_json()).collect();
+        let outcome = search.recall_with_live(
+            &store.snapshot,
+            &self.config,
+            &query,
+            None,
+            explicit_sources,
+        );
+        let hits_json: Vec<JsonValue> = outcome.hits.iter().map(|h| h.to_json()).collect();
 
-        let payload = JsonValue::object(vec![
+        let mut fields = vec![
             (
                 "strategy",
                 JsonValue::Str(effective_strategy.as_str().to_string()),
             ),
             ("count", JsonValue::Int(hits_json.len() as i64)),
             ("hits", JsonValue::Array(hits_json)),
-        ]);
+        ];
+        if outcome.hits.is_empty() {
+            if let Some(why) = outcome.why_empty {
+                fields.push(("why_empty", JsonValue::Str(why)));
+            }
+        }
+        let payload = JsonValue::object(fields);
         HttpResponse::json(200, &payload)
     }
 
@@ -840,29 +890,31 @@ pub struct MnemaDaemon {
 
 impl MnemaDaemon {
     pub fn bind(config: MnemaConfig) -> Result<Self, String> {
-        let server_cfg = ServerConfig {
-            bind_addr: config.server_bind.clone(),
-            max_threads: 32,
-            max_body_bytes: 2 * 1024 * 1024,
-            host_guard: true,
-            cors_origins: Vec::new(),
-            auth: AuthConfig {
-                admin_token_sha256: config.admin_token_sha256.clone(),
-                readonly_token_sha256: config.readonly_token_sha256.clone(),
-            },
-        };
         let state = DaemonState::open(config)?;
-        let server =
-            HttpServer::bind(server_cfg).map_err(|e| format!("failed to bind mnema-serve: {e}"))?;
-        Ok(Self { server, state })
+        let bind_addr = state.config.server_bind.clone();
+        Self::bind_with_state(state, &bind_addr)
     }
 
     pub fn bind_with_state(state: Arc<DaemonState>, bind_addr: &str) -> Result<Self, String> {
+        let loopback = is_loopback_bind(bind_addr);
+        let has_token = state
+            .config
+            .admin_token_sha256
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || state
+                .config
+                .readonly_token_sha256
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if !has_token {
+            return Err("mnema-serve refuses to bind without an auth token configured".to_string());
+        }
         let server_cfg = ServerConfig {
             bind_addr: bind_addr.to_string(),
             max_threads: 32,
             max_body_bytes: 2 * 1024 * 1024,
-            host_guard: true,
+            host_guard: loopback,
             cors_origins: Vec::new(),
             auth: AuthConfig {
                 admin_token_sha256: state.config.admin_token_sha256.clone(),
@@ -976,14 +1028,29 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
     None
 }
 
+/// Expand a leading `~` or `~/` (or `~\` on Windows) using [`user_home_dir`].
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        if let Some(home) = user_home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = user_home_dir() {
+            return home.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub(crate) fn resolve_default_home(override_home: Option<&Path>) -> PathBuf {
     if let Some(p) = override_home {
-        return p.to_path_buf();
+        return expand_tilde_path(p);
     }
     if let Ok(env_home) = std::env::var("MNEMA_HOME") {
         let trimmed = env_home.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return expand_tilde_path(Path::new(trimmed));
         }
     }
     if let Some(home) = user_home_dir() {
@@ -1087,203 +1154,6 @@ fn memory_error_response(err: &MemoryError) -> HttpResponse {
     HttpResponse::error_json(err.http_status(), code, &err.to_string())
 }
 
-pub(crate) fn parse_remember_request(v: &JsonValue) -> Result<RememberRequest, String> {
-    let content = v
-        .get("content")
-        .and_then(JsonValue::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "missing non-empty 'content' field".to_string())?
-        .to_string();
-
-    let room = v
-        .get("room")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-    let tags = parse_string_list(v.get("tags"));
-
-    let mut metadata = BTreeMap::new();
-    if let Some(entries) = v.get("metadata").and_then(JsonValue::as_object) {
-        for (k, val) in entries {
-            if let Some(s) = val.as_str() {
-                metadata.insert(k.clone(), s.to_string());
-            } else {
-                metadata.insert(k.clone(), val.to_json_string());
-            }
-        }
-    }
-
-    let memory_type = match v
-        .get("memory_type")
-        .or_else(|| v.get("type"))
-        .and_then(JsonValue::as_str)
-    {
-        Some(s) => Some(MemoryType::parse(s).ok_or_else(|| format!("invalid memory_type '{s}'"))?),
-        None => None,
-    };
-    let importance = v.get("importance").and_then(JsonValue::as_f64);
-    let pinned = v
-        .get("pinned")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
-    let author = v
-        .get("author")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-    let author_type = match v.get("author_type").and_then(JsonValue::as_str) {
-        Some(s) => Some(AuthorType::parse(s).ok_or_else(|| format!("invalid author_type '{s}'"))?),
-        None => None,
-    };
-    let source = v
-        .get("source")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-    let source_type = match v.get("source_type").and_then(JsonValue::as_str) {
-        Some(s) => Some(SourceType::parse(s).ok_or_else(|| format!("invalid source_type '{s}'"))?),
-        None => None,
-    };
-    let trust_tier = match v.get("trust_tier").and_then(JsonValue::as_str) {
-        Some(s) => Some(TrustTier::parse(s).ok_or_else(|| format!("invalid trust_tier '{s}'"))?),
-        None => None,
-    };
-    let valid_from_ms = v.get("valid_from_ms").and_then(JsonValue::as_i64);
-    let valid_until_ms = v.get("valid_until_ms").and_then(JsonValue::as_i64);
-    let external_ref = v
-        .get("external_ref")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-    let session_id = v
-        .get("session_id")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-
-    let mut links = Vec::new();
-    if let Some(arr) = v.get("links").and_then(JsonValue::as_array) {
-        for item in arr {
-            let target = item
-                .get("target")
-                .or_else(|| item.get("target_id"))
-                .and_then(JsonValue::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "link entry missing 'target'".to_string())?
-                .to_string();
-            let et_str = item
-                .get("edge_type")
-                .or_else(|| item.get("type"))
-                .and_then(JsonValue::as_str)
-                .unwrap_or("related_to");
-            let edge_type = EdgeType::parse(et_str)
-                .ok_or_else(|| format!("invalid link edge_type '{et_str}'"))?;
-            links.push(LinkInput { target, edge_type });
-        }
-    }
-
-    Ok(RememberRequest {
-        content,
-        room,
-        tags,
-        metadata,
-        memory_type,
-        importance,
-        pinned,
-        author,
-        author_type,
-        source,
-        source_type,
-        trust_tier,
-        valid_from_ms,
-        valid_until_ms,
-        external_ref,
-        links,
-        session_id,
-    })
-}
-
-pub(crate) fn parse_recall_query(v: &JsonValue, cfg: &MnemaConfig) -> Result<RecallQuery, String> {
-    let mut q = RecallQuery {
-        strict_floor: cfg.strict_floor,
-        ..RecallQuery::default()
-    };
-
-    q.query = v
-        .get("query")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-
-    if let Some(s) = v.get("strategy").and_then(JsonValue::as_str) {
-        if !s.trim().is_empty() {
-            q.strategy =
-                Some(RecallStrategy::parse(s).ok_or_else(|| format!("invalid strategy '{s}'"))?);
-        }
-    }
-
-    let sources = parse_string_list(v.get("sources"));
-    if !sources.is_empty() {
-        q.sources = sources;
-    }
-
-    q.project = v
-        .get("project")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-    q.room = v
-        .get("room")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-    q.tags = parse_string_list(v.get("tags"));
-    if let Some(lim) = v.get("limit").and_then(JsonValue::as_u64) {
-        q.limit = (lim as usize).clamp(1, 500);
-    }
-    q.fuzzy = v.get("fuzzy").and_then(JsonValue::as_bool);
-    if let Some(strict) = v.get("strict").and_then(JsonValue::as_bool) {
-        q.strict = strict;
-    }
-    if let Some(floor) = v.get("strict_floor").and_then(JsonValue::as_f64) {
-        q.strict_floor = floor;
-    }
-    q.at_ms = v
-        .get("at_ms")
-        .or_else(|| v.get("at"))
-        .and_then(JsonValue::as_i64);
-    q.valid_at_ms = v
-        .get("valid_at_ms")
-        .or_else(|| v.get("valid_at"))
-        .and_then(JsonValue::as_i64);
-    if let Some(div) = v.get("diverse").and_then(JsonValue::as_bool) {
-        q.diverse = div;
-    }
-    q.salience_override = v
-        .get("salience_override")
-        .or_else(|| v.get("salience"))
-        .and_then(JsonValue::as_f64);
-    q.recency_override = v
-        .get("recency_override")
-        .or_else(|| v.get("recency"))
-        .and_then(JsonValue::as_f64);
-    if let Some(gr) = v.get("graph_rerank").and_then(JsonValue::as_bool) {
-        q.graph_rerank = gr;
-    }
-    q.pack_budget = v
-        .get("pack_budget")
-        .or_else(|| v.get("pack"))
-        .or_else(|| v.get("budget"))
-        .and_then(JsonValue::as_u64)
-        .map(|n| n as usize);
-    q.exclude_ids = parse_string_list(v.get("exclude_ids"));
-    if let Some(exp) = v.get("explain").and_then(JsonValue::as_bool) {
-        q.explain = exp;
-    }
-    if let Some(enr) = v.get("enrich").and_then(JsonValue::as_bool) {
-        q.enrich = enr;
-    }
-    q.session_id = v
-        .get("session_id")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-
-    Ok(q)
-}
-
 pub(crate) fn parse_string_list(val: Option<&JsonValue>) -> Vec<String> {
     match val {
         Some(JsonValue::Array(items)) => items
@@ -1300,5 +1170,30 @@ pub(crate) fn parse_string_list(val: Option<&JsonValue>) -> Vec<String> {
             .map(ToString::to_string)
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tilde_expands_home_and_never_leaves_literal_tilde() {
+        let Some(home) = user_home_dir() else {
+            return;
+        };
+        assert_eq!(expand_tilde_path(Path::new("~")), home);
+        assert_eq!(
+            expand_tilde_path(Path::new("~/.mnema")),
+            home.join(".mnema")
+        );
+        assert_eq!(
+            expand_tilde_path(Path::new("~\\.mnema")),
+            home.join(".mnema")
+        );
+        assert_eq!(
+            expand_tilde_path(Path::new("/abs/path")),
+            PathBuf::from("/abs/path")
+        );
     }
 }

@@ -524,6 +524,17 @@ fn parse_admin_policy(root: &TomlValue) -> Result<AdminPolicyConfig, ConfigError
         }
         ap.backup_max_age_days = d as u64;
     }
+    if let Some(v) = tbl.get("prune_min_age_days") {
+        let d = v.as_i64().ok_or_else(|| {
+            ConfigError::new("admin_policy.prune_min_age_days must be an integer")
+        })?;
+        if d < 0 {
+            return Err(ConfigError::new(
+                "admin_policy.prune_min_age_days must be non-negative",
+            ));
+        }
+        ap.prune_min_age_days = d as u64;
+    }
     if let Some(v) = tbl.get("capture_staging_room") {
         let s = v.as_str().ok_or_else(|| {
             ConfigError::new("admin_policy.capture_staging_room must be a string")
