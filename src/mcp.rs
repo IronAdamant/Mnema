@@ -1188,6 +1188,9 @@ impl MnemaMcpServer {
             Ok(s) => s,
             Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
+        if let Err(e) = crate::mcp_validate::validate_sources(&sources) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
         let explicit_sources = !sources.is_empty();
         let limit = match opt_usize_range(args, "limit", 1, 200) {
             Ok(l) => l.unwrap_or(10),

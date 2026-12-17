@@ -159,6 +159,20 @@ pub fn opt_string_list(args: &JsonValue, name: &str) -> Result<Vec<String>, Stri
     }
 }
 
+/// Validate an explicit list of recall source names against `VALID_SOURCES`.
+pub fn validate_sources(sources: &[String]) -> Result<(), String> {
+    for src in sources {
+        let lc = src.to_ascii_lowercase();
+        if !VALID_SOURCES.contains(&lc.as_str()) {
+            return Err(format!(
+                "invalid parameter 'sources' ('{src}'): expected one of {}",
+                VALID_SOURCES.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Strict parser for `mnema_recall` (and HTTP `POST /recall`) arguments.
 pub fn parse_recall_query_strict(
     v: &JsonValue,
@@ -216,15 +230,7 @@ pub fn parse_recall_query_strict(
     let sources = opt_string_list(v, "sources")?;
     let explicit_sources = !sources.is_empty();
     if explicit_sources {
-        for src in &sources {
-            let lc = src.to_ascii_lowercase();
-            if !VALID_SOURCES.contains(&lc.as_str()) {
-                return Err(format!(
-                    "invalid parameter 'sources' ('{src}'): expected one of {}",
-                    VALID_SOURCES.join(", ")
-                ));
-            }
-        }
+        validate_sources(&sources)?;
         q.sources = sources;
     }
 
@@ -246,26 +252,19 @@ pub fn parse_recall_query_strict(
     if let Some(div) = opt_bool(v, "diverse")? {
         q.diverse = div;
     }
-    q.salience_override = if v.get("salience_override").is_some() {
-        opt_f64_range(v, "salience_override", 0.0, 100.0)?
-    } else {
-        opt_f64_range(v, "salience", 0.0, 100.0)?
-    };
-    q.recency_override = if v.get("recency_override").is_some() {
-        opt_f64_range(v, "recency_override", 0.0, 100.0)?
-    } else {
-        opt_f64_range(v, "recency", 0.0, 100.0)?
-    };
+    let salience_override = opt_f64_range(v, "salience_override", 0.0, 100.0)?;
+    let salience_alias = opt_f64_range(v, "salience", 0.0, 100.0)?;
+    q.salience_override = salience_override.or(salience_alias);
+    let recency_override = opt_f64_range(v, "recency_override", 0.0, 100.0)?;
+    let recency_alias = opt_f64_range(v, "recency", 0.0, 100.0)?;
+    q.recency_override = recency_override.or(recency_alias);
     if let Some(gr) = opt_bool(v, "graph_rerank")? {
         q.graph_rerank = gr;
     }
-    q.pack_budget = if v.get("pack_budget").is_some() {
-        opt_usize_range(v, "pack_budget", 1, 500_000)?
-    } else if v.get("pack").is_some() {
-        opt_usize_range(v, "pack", 1, 500_000)?
-    } else {
-        opt_usize_range(v, "budget", 1, 500_000)?
-    };
+    let pack_budget = opt_usize_range(v, "pack_budget", 1, 500_000)?;
+    let pack_alias = opt_usize_range(v, "pack", 1, 500_000)?;
+    let budget_alias = opt_usize_range(v, "budget", 1, 500_000)?;
+    q.pack_budget = pack_budget.or(pack_alias).or(budget_alias);
     q.exclude_ids = opt_string_list(v, "exclude_ids")?;
     if let Some(exp) = opt_bool(v, "explain")? {
         q.explain = exp;
@@ -368,21 +367,29 @@ pub fn parse_remember_request_strict(
         None | Some(JsonValue::Null) => {}
         Some(JsonValue::Array(arr)) => {
             for item in arr {
-                let target = item
-                    .get("target")
-                    .or_else(|| item.get("target_id"))
-                    .and_then(JsonValue::as_str)
+                if !matches!(item, JsonValue::Object(_)) {
+                    return Err(
+                        "invalid parameter 'links': each entry must be a JSON object".to_string(),
+                    );
+                }
+                reject_unknown_params(
+                    item,
+                    "mnema_remember.links[]",
+                    &["target", "target_id", "edge_type", "type"],
+                )?;
+                let t1 = opt_str(item, "target")?;
+                let t2 = opt_str(item, "target_id")?;
+                let target = t1
+                    .or(t2)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| {
                         "invalid parameter 'links': each entry must include a non-empty string 'target'"
                             .to_string()
                     })?
                     .to_string();
-                let et_str = item
-                    .get("edge_type")
-                    .or_else(|| item.get("type"))
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("related_to");
+                let et1 = opt_str(item, "edge_type")?;
+                let et2 = opt_str(item, "type")?;
+                let et_str = et1.or(et2).unwrap_or("related_to");
                 let edge_type = EdgeType::parse(et_str)
                     .ok_or_else(|| format!("invalid parameter 'links[].edge_type' ('{et_str}')"))?;
                 links.push(LinkInput { target, edge_type });

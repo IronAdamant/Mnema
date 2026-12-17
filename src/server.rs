@@ -574,24 +574,77 @@ impl DaemonState {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        let source = match body
-            .get("source")
-            .or_else(|| body.get("source_id"))
-            .or_else(|| body.get("memory_id"))
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(s) => s,
-            None => return HttpResponse::error_json(400, "invalid_input", "missing source id"),
+        if let Err(e) = crate::mcp_validate::reject_unknown_params(
+            &body,
+            "POST /link",
+            &[
+                "source",
+                "source_id",
+                "memory_id",
+                "target",
+                "target_id",
+                "edge_type",
+                "type",
+                "context",
+                "doc_id",
+                "atlas_ref",
+                "relation",
+            ],
+        ) {
+            return HttpResponse::error_json(400, "invalid_params", &e);
+        }
+        let s1 = match crate::mcp_validate::opt_str(&body, "source") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let s2 = match crate::mcp_validate::opt_str(&body, "source_id") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let s3 = match crate::mcp_validate::opt_str(&body, "memory_id") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let Some(source) = s1.or(s2).or(s3).filter(|s| !s.trim().is_empty()) else {
+            return HttpResponse::error_json(400, "invalid_input", "missing source id");
+        };
+        let doc_id = match crate::mcp_validate::opt_str(&body, "doc_id") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let atlas_ref = match crate::mcp_validate::opt_str(&body, "atlas_ref") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let relation = match crate::mcp_validate::opt_str(&body, "relation") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let t1 = match crate::mcp_validate::opt_str(&body, "target") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let t2 = match crate::mcp_validate::opt_str(&body, "target_id") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let et1 = match crate::mcp_validate::opt_str(&body, "edge_type") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let et2 = match crate::mcp_validate::opt_str(&body, "type") {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+        };
+        let context = match crate::mcp_validate::opt_str(&body, "context") {
+            Ok(v) => v.map(ToString::to_string),
+            Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
         };
 
         let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
 
-        if let Some(doc_id) = body.get("doc_id").and_then(JsonValue::as_str) {
-            let rel = body
-                .get("relation")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("references_doc");
+        if let Some(doc_id) = doc_id {
+            let rel = relation.unwrap_or("references_doc");
             return match link_doc(&mut eng.store, source, doc_id, rel) {
                 Ok(e) => HttpResponse::json(
                     200,
@@ -607,11 +660,8 @@ impl DaemonState {
             };
         }
 
-        if let Some(atlas_ref) = body.get("atlas_ref").and_then(JsonValue::as_str) {
-            let rel = body
-                .get("relation")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("references_graph");
+        if let Some(atlas_ref) = atlas_ref {
+            let rel = relation.unwrap_or("references_graph");
             return match link_atlas(&mut eng.store, source, atlas_ref, rel) {
                 Ok(e) => HttpResponse::json(
                     200,
@@ -627,20 +677,10 @@ impl DaemonState {
             };
         }
 
-        let target = match body
-            .get("target")
-            .or_else(|| body.get("target_id"))
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(t) => t,
-            None => return HttpResponse::error_json(400, "invalid_input", "missing target id"),
+        let Some(target) = t1.or(t2).filter(|s| !s.trim().is_empty()) else {
+            return HttpResponse::error_json(400, "invalid_input", "missing target id");
         };
-        let edge_str = body
-            .get("edge_type")
-            .or_else(|| body.get("type"))
-            .and_then(JsonValue::as_str)
-            .unwrap_or("related_to");
+        let edge_str = et1.or(et2).unwrap_or("related_to");
         let Some(edge_type) = EdgeType::parse(edge_str) else {
             return HttpResponse::error_json(
                 400,
@@ -648,10 +688,6 @@ impl DaemonState {
                 &format!("unknown edge_type '{edge_str}'"),
             );
         };
-        let context = body
-            .get("context")
-            .and_then(JsonValue::as_str)
-            .map(ToString::to_string);
 
         match link_memories(&mut eng.store, source, target, edge_type, context) {
             Ok(edge) => {
@@ -764,13 +800,19 @@ impl DaemonState {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            match body.get("roots").and_then(JsonValue::as_array) {
-                Some(arr) => arr
-                    .iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(PathBuf::from)
-                    .collect(),
-                None => default_scan_roots(),
+            if let Err(e) =
+                crate::mcp_validate::reject_unknown_params(&body, "POST /tandem/sync", &["roots"])
+            {
+                return HttpResponse::error_json(400, "invalid_params", &e);
+            }
+            let list = match crate::mcp_validate::opt_string_list(&body, "roots") {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+            };
+            if list.is_empty() {
+                default_scan_roots()
+            } else {
+                list.into_iter().map(PathBuf::from).collect()
             }
         };
 

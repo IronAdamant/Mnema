@@ -62,9 +62,12 @@ impl ViewerServer {
         let launch_token = match explicit_token {
             Some(tok) => {
                 let trimmed = tok.trim();
-                if trimmed.len() < 16 {
+                let valid_chars = trimmed.bytes().all(|b| {
+                    b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\')
+                });
+                if trimmed.len() < 16 || !valid_chars {
                     return Err(
-                        "mnema view launch token must be at least 16 characters; set MNEMA_VIEW_TOKEN and retry"
+                        "mnema view launch token must be at least 16 printable ASCII characters without whitespace, ';', ',', '\"', or '\\'; set MNEMA_VIEW_TOKEN and retry"
                             .to_string(),
                     );
                 }

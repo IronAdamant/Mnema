@@ -297,3 +297,133 @@ fn p1_http_dream_validates_params_and_reports_pruned_ids_and_rejects_dup_origin(
     let _ = TcpStream::connect(addr);
     let _ = handle.join();
 }
+
+#[test]
+fn p2_fixes_viewer_token_charset_null_aliases_links_search_sources_and_http_routes() {
+    let home = temp_dir("p2_fixes");
+    let mut cfg = MnemaConfig::load_or_init_home(&home).unwrap();
+    let tok = "p2-test-token-1234567890abcdef";
+    cfg.server_bind = "127.0.0.1:0".to_string();
+    cfg.admin_token_sha256 = Some(sha256_hex(tok.as_bytes()));
+
+    // 1. Viewer token rejects non-ASCII (even >=16 UTF-8 bytes) and Set-Cookie delimiters.
+    for bad_tok in [
+        "😀😀😀😀",
+        "0123456789abcdef; Path=/evil",
+        "0123456789abcdef,evil",
+        "0123456789abcdef\"evil",
+        "0123456789abcdef\\evil",
+        "0123456789abcdef evil",
+    ] {
+        let err = mnema::viewer::ViewerServer::bind_with_token(
+            home.clone(),
+            "127.0.0.1:0",
+            Some(bad_tok.into()),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("viewer token '{bad_tok}' must be refused"));
+        assert!(
+            err.contains("printable ASCII"),
+            "unexpected error for '{bad_tok}': {err}"
+        );
+    }
+
+    // 2. MCP null-primary aliases, links[] strictness, and mnema_search sources validation.
+    let surface = ToolSurface::parse(Some("all,aliases"), None).unwrap();
+    let mcp = MnemaMcpServer::open_with_surface(cfg.clone(), Access::ReadWrite, surface).unwrap();
+    let r1 = mcp
+        .dispatch_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"anchor record for links"}}}"#,
+        )
+        .unwrap();
+    let r1_parsed = JsonValue::parse(&r1).unwrap();
+    let r1_text = r1_parsed
+        .get("result")
+        .and_then(|v| v.get("content"))
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(|v| v.get("text"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    let anchor_id = JsonValue::parse(r1_text)
+        .unwrap()
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+
+    for (id, call) in [
+        (
+            2,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mnema_recall","arguments":{"query":"anchor","salience_override":null,"salience":"bad"}}}"#.to_string(),
+        ),
+        (
+            3,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mnema_recall","arguments":{"query":"anchor","recency_override":null,"recency":"bad"}}}"#.to_string(),
+        ),
+        (
+            4,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mnema_recall","arguments":{"query":"anchor","pack_budget":null,"pack":"bad"}}}"#.to_string(),
+        ),
+        (
+            5,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"mnema_remember","arguments":{{"content":"bad link type","links":[{{"target":"{anchor_id}","edge_type":123}}]}}}}}}"#
+            ),
+        ),
+        (
+            6,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"mnema_remember","arguments":{{"content":"bad link key","links":[{{"target":"{anchor_id}","bogus":true}}]}}}}}}"#
+            ),
+        ),
+        (
+            7,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mnema_search","arguments":{"query":"anchor","sources":["bogus_source"]}}}"#.to_string(),
+        ),
+    ] {
+        let resp = mcp.dispatch_line(&call).unwrap();
+        assert!(
+            resp.contains("\"isError\":true"),
+            "call {id} must fail strict validation, got: {resp}"
+        );
+    }
+
+    // 3. HTTP POST /link and POST /tandem/sync reject unknown/mistyped params with 400.
+    drop(mcp);
+    let daemon = MnemaDaemon::bind(cfg).unwrap();
+    let addr = daemon.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_bg = Arc::clone(&shutdown);
+    let handle = std::thread::spawn(move || {
+        let _ = daemon.serve(shutdown_bg);
+    });
+
+    for (path, body) in [
+        (
+            "/link",
+            format!(r#"{{"source":"{anchor_id}","target":"{anchor_id}","edge_type":123}}"#),
+        ),
+        (
+            "/link",
+            format!(r#"{{"source":"{anchor_id}","target":"{anchor_id}","bogus":true}}"#),
+        ),
+        ("/tandem/sync", r#"{"bogus":1}"#.to_string()),
+        ("/tandem/sync", r#"{"roots":123}"#.to_string()),
+    ] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let resp = raw_http_request(addr, &req);
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "POST {path} with {body} must return 400, got: {resp}"
+        );
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    let _ = handle.join();
+}
