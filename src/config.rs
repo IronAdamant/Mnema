@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::types::{
     AdminPolicyConfig, RecallBoostConfig, RecallStrategy, WritePolicyConfig, WriteSafety,
 };
-use crate::velum::crypto::random_hex;
+use crate::velum::crypto::id_hex;
 use crate::velum::privacy::PrivacyMode;
 use crate::velum::toml::{
     deep_merge, get_path, parse as parse_toml, strip_untrusted_project_keys, TomlValue,
@@ -320,7 +320,7 @@ impl MnemaConfig {
         }
 
         let default_toml = Self::default_toml_string();
-        let tmp_path = home_dir.join(format!("mnema.toml.{}.tmp", random_hex(8)));
+        let tmp_path = home_dir.join(format!("mnema.toml.{}.tmp", id_hex(8)));
         {
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -767,7 +767,7 @@ hnsw_threshold = 1024
 
     #[test]
     fn load_or_init_home_creates_and_enforces_strict_on_reload() {
-        let dir = std::env::temp_dir().join(format!("mnema-cfg-test-{}", random_hex(8)));
+        let dir = std::env::temp_dir().join(format!("mnema-cfg-test-{}", id_hex(8)));
         let cfg = MnemaConfig::load_or_init_home(&dir).unwrap();
         assert_eq!(cfg.write_safety, WriteSafety::VERBATIM);
         assert_eq!(cfg.recall_boost, RecallBoostConfig::VERBATIM);

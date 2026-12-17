@@ -16,14 +16,14 @@ use mnema::server::{http_request, DaemonState, MnemaDaemon};
 use mnema::store::MnemaStore;
 use mnema::tandem::sync_tandem;
 use mnema::types::{EdgeType, LinkInput, MemoryType, RecallQuery, RecallStrategy, WriteSafety};
-use mnema::velum::crypto::{random_hex, sha256_hex};
+use mnema::velum::crypto::{id_hex, sha256_hex};
 use mnema::velum::http::HttpRequest;
 use mnema::velum::json::JsonValue;
 use mnema::velum::mcp::Access;
 use mnema::viewer::{handle_viewer_request, render_viewer_html, ViewerServer};
 
 fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mnema-it-{label}-{}", random_hex(8)));
+    let dir = std::env::temp_dir().join(format!("mnema-it-{label}-{}", id_hex(8)));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -1132,7 +1132,12 @@ fn l_http_daemon_web_viewer_and_cli_e2e() {
     );
     let before_viewer = dir_fingerprint(&home);
 
-    let viewer = ViewerServer::bind(home.clone(), "127.0.0.1:0").unwrap();
+    let viewer = ViewerServer::bind_with_token(
+        home.clone(),
+        "127.0.0.1:0",
+        Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into()),
+    )
+    .unwrap();
     let token = viewer.launch_token().to_string();
     assert_eq!(token.len(), 64, "launch token must be 64 hex chars");
 

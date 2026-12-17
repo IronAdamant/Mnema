@@ -330,7 +330,7 @@ pub fn read_local_serve_token(home_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::velum::crypto::random_hex;
+    use crate::velum::crypto::id_hex;
 
     fn req_with_headers(method: &str, path: &str, headers: Vec<(&str, &str)>) -> HttpRequest {
         HttpRequest {
@@ -355,7 +355,7 @@ mod tests {
         assert!(!is_loopback_bind("[::]:4190"));
         assert!(!is_loopback_bind("192.168.1.10:4190"));
 
-        let dir = std::env::temp_dir().join(format!("mnema-auth-test-{}", random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("mnema-auth-test-{}", id_hex(6)));
         let mut cfg = MnemaConfig::verbatim_default(dir);
         let err = ensure_serve_auth(&mut cfg, "0.0.0.0:4190").unwrap_err();
         assert!(err.contains("non-loopback"));
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn default_bind_without_token_behaves_safely_per_platform() {
-        let dir = std::env::temp_dir().join(format!("mnema-auth-plat-{}", random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("mnema-auth-plat-{}", id_hex(6)));
         let _ = std::fs::create_dir_all(&dir);
         let mut cfg = MnemaConfig::verbatim_default(dir.clone());
         let res = ensure_serve_auth(&mut cfg, "127.0.0.1:4190");

@@ -35,9 +35,46 @@ pub struct ViewerServer {
 
 impl ViewerServer {
     /// Verifies the store can be opened strictly read-only and binds the HTTP listener.
+    /// Uses `MNEMA_VIEW_TOKEN` when set, otherwise generates a 32-byte OS-CSPRNG token
+    /// (refusing on platforms without a pure-std OS CSPRNG rather than using weak RNG).
     pub fn bind(home_dir: PathBuf, bind_addr: &str) -> Result<Self, String> {
+        let env_token = std::env::var("MNEMA_VIEW_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::bind_with_token(home_dir, bind_addr, env_token)
+    }
+
+    /// Binds the read-only localhost viewer with an explicit launch token (or OS CSPRNG when `None`).
+    pub fn bind_with_token(
+        home_dir: PathBuf,
+        bind_addr: &str,
+        explicit_token: Option<String>,
+    ) -> Result<Self, String> {
+        if !crate::serve_auth::is_loopback_bind(bind_addr) {
+            return Err(format!(
+                "mnema view is localhost-only and refuses non-loopback bind '{bind_addr}'"
+            ));
+        }
         // Validate strictly read-only access without creating lockfile or writing any bytes.
         let _probe = MnemaStore::open_readonly(&home_dir)?;
+
+        let launch_token = match explicit_token {
+            Some(tok) => {
+                let trimmed = tok.trim();
+                if trimmed.len() < 16 {
+                    return Err(
+                        "mnema view launch token must be at least 16 characters; set MNEMA_VIEW_TOKEN and retry"
+                            .to_string(),
+                    );
+                }
+                trimmed.to_string()
+            }
+            None => random_hex(32).map_err(|_| {
+                "mnema view requires a launch token on this platform; set MNEMA_VIEW_TOKEN (at least 16 characters) and retry"
+                    .to_string()
+            })?,
+        };
 
         let cfg = ServerConfig {
             bind_addr: bind_addr.to_string(),
@@ -49,7 +86,6 @@ impl ViewerServer {
         };
         let server = HttpServer::bind(cfg)
             .map_err(|e| format!("failed to bind viewer on {bind_addr}: {e}"))?;
-        let launch_token = random_hex(32); // 32 bytes = 64 lowercase hex chars
 
         Ok(Self {
             server,

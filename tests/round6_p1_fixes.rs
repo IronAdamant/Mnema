@@ -252,6 +252,47 @@ fn p1_http_dream_validates_params_and_reports_pruned_ids_and_rejects_dup_origin(
         "POST /dream must report min_age_days and pruned_ids: {ok_dream_resp}"
     );
 
+    // Wave 2 Velum fix (rev-mnema-p1 Finding 2): non-ASCII Authorization headers where byte 7
+    // falls inside a UTF-8 char must return HTTP 400/401 cleanly without panicking or dropping TCP!
+    for bad_auth in ["😀😀", "Beare😀x", "Bearer 😀token"] {
+        let req = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {bad_auth}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        let resp = raw_http_request(addr, &req);
+        assert!(
+            resp.starts_with("HTTP/1.1 400") || resp.starts_with("HTTP/1.1 401"),
+            "non-ASCII Authorization '{bad_auth}' must return 400/401 cleanly (no panic), got: {resp}"
+        );
+        let auth_cfg = mnema::velum::http::AuthConfig {
+            admin_token_sha256: Some(sha256_hex(tok.as_bytes())),
+            readonly_token_sha256: None,
+        };
+        assert_eq!(
+            auth_cfg.verify_bearer(Some(bad_auth)),
+            mnema::velum::http::AuthLevel::Public
+        );
+    }
+
+    // Viewer refuses short tokens and non-loopback binds (and never silently falls back to weak RNG).
+    let short_err = mnema::viewer::ViewerServer::bind_with_token(
+        home.clone(),
+        "127.0.0.1:0",
+        Some("short".into()),
+    )
+    .err()
+    .expect("short viewer token must be refused");
+    assert!(short_err.contains("at least 16"));
+
+    let remote_err = mnema::viewer::ViewerServer::bind_with_token(
+        home.clone(),
+        "0.0.0.0:0",
+        Some("valid-viewer-token-1234567890".into()),
+    )
+    .err()
+    .expect("non-loopback viewer bind must be refused");
+    assert!(remote_err.contains("localhost-only"));
+
     shutdown.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(addr);
     let _ = handle.join();

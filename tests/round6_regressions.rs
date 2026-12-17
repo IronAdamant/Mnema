@@ -21,12 +21,12 @@ use mnema::search::SearchEngine;
 use mnema::server::{expand_tilde_path, DaemonState};
 use mnema::store::MnemaStore;
 use mnema::types::{now_ms, AuthorType, RecallQuery, RecallStrategy, TrustTier};
-use mnema::velum::crypto::random_hex;
+use mnema::velum::crypto::id_hex;
 use mnema::velum::json::JsonValue;
 use mnema::velum::mcp::Access;
 
 fn scratch_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mnema-r6-{label}-{}", random_hex(8)));
+    let dir = std::env::temp_dir().join(format!("mnema-r6-{label}-{}", id_hex(8)));
     fs::create_dir_all(&dir).expect("create scratch dir");
     dir
 }

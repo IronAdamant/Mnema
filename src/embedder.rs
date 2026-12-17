@@ -20,7 +20,7 @@ use crate::config::MnemaConfig;
 use crate::fuzzy::{char_trigrams, split_identifier};
 use crate::transformer::QuantizedTransformer;
 use crate::vec_index::l2_normalize;
-use crate::velum::crypto::{crc32c, ct_eq, random_hex, sha256, sha256_hex};
+use crate::velum::crypto::{crc32c, ct_eq, id_hex, sha256, sha256_hex};
 
 pub const MVEC_MAGIC: &[u8; 4] = b"MVEC";
 pub const MVEC_VERSION: u32 = 1;
@@ -308,7 +308,7 @@ impl Model2VecEmbedder {
         let bytes = self.to_mvec_bytes();
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| format!("failed to create mvec dir: {e}"))?;
-        let tmp = parent.join(format!("model.mvec.{}.tmp", random_hex(8)));
+        let tmp = parent.join(format!("model.mvec.{}.tmp", id_hex(8)));
         {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -835,7 +835,7 @@ mod tests {
 
     #[test]
     fn dimension_check_cached_and_fallback_never_pollute_primary_cache() {
-        let dir = std::env::temp_dir().join(format!("mnema-ecache-{}", random_hex(8)));
+        let dir = std::env::temp_dir().join(format!("mnema-ecache-{}", id_hex(8)));
         let cache_path = dir.join("embed_cache.wal");
 
         // Dimension check rejects mismatched vector lengths.

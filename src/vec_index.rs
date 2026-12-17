@@ -13,7 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use crate::velum::crypto::{random_hex, sha256_hex};
+use crate::velum::crypto::{id_hex, sha256_hex};
 
 pub const DEFAULT_HNSW_THRESHOLD: usize = 25_000;
 const KEYS_HEADER_PREFIX: &str = "#mnema-keys";
@@ -880,7 +880,7 @@ impl VectorEngine {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create dir for keys sidecar: {e}"))?;
-        let tmp = parent.join(format!("index.keys.{}.tmp", random_hex(8)));
+        let tmp = parent.join(format!("index.keys.{}.tmp", id_hex(8)));
         {
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
@@ -1074,7 +1074,7 @@ mod tests {
         }
         assert!(engine.is_hnsw_active());
 
-        let dir = std::env::temp_dir().join(format!("mnema-keys-{}", random_hex(8)));
+        let dir = std::env::temp_dir().join(format!("mnema-keys-{}", id_hex(8)));
         let keys_path = dir.join("vec.keys");
         engine.save_keys_sidecar(&keys_path).unwrap();
         assert_eq!(check_keys_file_integrity(&keys_path).unwrap(), 25);

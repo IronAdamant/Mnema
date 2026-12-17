@@ -36,7 +36,7 @@ use mnema::types::{
     now_ms, EdgeType, LinkInput, MemoryType, RecallQuery, RecallStrategy, WriteSafety,
 };
 use mnema::vec_index::cosine_similarity as vec_cosine_f32;
-use mnema::velum::crypto::{crc32c, random_hex, sha256_hex};
+use mnema::velum::crypto::{crc32c, id_hex, sha256_hex};
 use mnema::velum::http::HttpRequest;
 use mnema::velum::json::JsonValue;
 use mnema::velum::mcp::Access;
@@ -44,7 +44,7 @@ use mnema::velum::unicode::strip_invisible;
 use mnema::viewer::{handle_viewer_request, render_viewer_html, ViewerServer};
 
 fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mnema-adv-{label}-{}", random_hex(8)));
+    let dir = std::env::temp_dir().join(format!("mnema-adv-{label}-{}", id_hex(8)));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -1823,8 +1823,12 @@ fn adv7_mcp_security_policy_fencing_daemon_and_readonly_0555_viewer() {
         fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).unwrap();
     }
 
-    let viewer = ViewerServer::bind(home.clone(), "127.0.0.1:0")
-        .expect("mnema view MUST open strictly read-only even on a 0o555 directory!");
+    let viewer = ViewerServer::bind_with_token(
+        home.clone(),
+        "127.0.0.1:0",
+        Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
+    )
+    .expect("mnema view MUST open strictly read-only even on a 0o555 directory!");
     let token = viewer.launch_token().to_string();
     assert_eq!(token.len(), 64);
     let v_addr = viewer.local_addr().unwrap().to_string();

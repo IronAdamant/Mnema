@@ -21,7 +21,7 @@ use crate::types::{
     RoomRecord, SkillLedgerEntry, SkillRecord, SkillVersion, SourceType, StoreSnapshot,
     TimelineEvent, TombstoneRecord, TrustTier, SCHEMA_VERSION,
 };
-use crate::velum::crypto::{crc32c, random_hex, sha256_hex};
+use crate::velum::crypto::{crc32c, id_hex, sha256_hex};
 use crate::velum::json::JsonValue;
 use crate::velum::unicode::tombstone_canonical;
 
@@ -741,7 +741,7 @@ fn format_lock_held_error(home_dir: &Path, existing: &str) -> String {
 fn acquire_lock_with_role(home_dir: &Path, role: &str) -> Result<LockGuard, String> {
     let lock_path = home_dir.join("store.lock");
     let pid = std::process::id();
-    let owner_token = format!("{pid}\n{}\n{}\n{role}\n", now_ms(), random_hex(16));
+    let owner_token = format!("{pid}\n{}\n{}\n{role}\n", now_ms(), id_hex(16));
 
     // Fast path: atomic exclusive creation.
     if let Some(_held) = try_create_new_lock(&lock_path, &owner_token)? {
@@ -812,7 +812,7 @@ fn acquire_lock_with_role(home_dir: &Path, role: &str) -> Result<LockGuard, Stri
 
         // Stale lock detected: perform zero-window atomic rename handoff so `store.lock`
         // never disappears between unlink and recreate.
-        let tmp_lock = home_dir.join(format!("store.lock.{}.tmp", random_hex(8)));
+        let tmp_lock = home_dir.join(format!("store.lock.{}.tmp", id_hex(8)));
         write_new_file_0600(&tmp_lock, owner_token.as_bytes())?;
         if let Err(e) = rename_with_retry(&tmp_lock, &lock_path) {
             let _ = fs::remove_file(&tmp_lock);
@@ -959,7 +959,7 @@ fn atomic_write_file(dir: &Path, target: &Path, data: &[u8]) -> Result<(), Strin
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("state");
-    let tmp = dir.join(format!("{name}.{}.tmp", random_hex(8)));
+    let tmp = dir.join(format!("{name}.{}.tmp", id_hex(8)));
     write_new_file_0600(&tmp, data)?;
     if let Err(e) = rename_with_retry(&tmp, target) {
         let _ = fs::remove_file(&tmp);
@@ -2452,7 +2452,7 @@ mod tests {
     use super::*;
 
     fn temp_home(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("mnema-store-{tag}-{}", random_hex(8)))
+        std::env::temp_dir().join(format!("mnema-store-{tag}-{}", id_hex(8)))
     }
 
     fn make_memory(id: &str, content: &str) -> MemoryRecord {
@@ -2699,7 +2699,7 @@ mod tests {
             "store '/tmp/x' is locked by active PID 9999"
         ));
 
-        let dir = std::env::temp_dir().join(format!("mnema-serve-lock-msg-{}", random_hex(8)));
+        let dir = std::env::temp_dir().join(format!("mnema-serve-lock-msg-{}", id_hex(8)));
         fs::create_dir_all(&dir).expect("create temp dir");
         let _serve = MnemaStore::open_with_role(&dir, "mnema-serve").expect("serve open");
         let mut writer = MnemaStore::open_unlocked(&dir).expect("open unlocked");

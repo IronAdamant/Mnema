@@ -35,7 +35,7 @@ Mnema (`v0.1.1`, Schema v1) is a clean-room, zero-dependency, pure-`std` Rust bi
 
 - **Zero external dependencies:** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are all empty; `Cargo.lock` contains strictly `1` package (`mnema`).
 - **Memory-safe & portable:** `#![forbid(unsafe_code)]` across all four crate roots (`lib.rs`, `main.rs`, `mnema_mcp.rs`, `mnema_serve.rs`); Rust `1.83` (`edition = "2021"`). MIT licence.
-- **Verified Velum core:** Embeds `Velum/src/velum_core/` verbatim at `src/velum/` and verifies its SHA-256 stamp (`4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae`) in `tests/velum_copy.rs`.
+- **Verified Velum core:** Embeds `Velum/src/velum_core/` verbatim (32 files) at `src/velum/` and verifies its SHA-256 stamp (`352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8`) in `tests/velum_copy.rs`.
 - **Crash-safe ACID storage (`src/store.rs`):** Length-prefixed CRC32C write-ahead log (`state.wal`) with `sync_data`, torn trailing frame recovery, atomic `b"MNEM"` + CRC32C snapshot compaction (`state.snap` at 256 frames / 4 MiB), `create_new` PID lockfile (`store.lock`) with stale-PID rename handoff, and strict zero-write `open_readonly` mode.
 
 ### Architecture, Formats & Algorithms
@@ -202,7 +202,7 @@ MCP client configuration:
   - Security: mandatory Bearer auth on every route (no unauthenticated endpoints). Non-loopback binds are refused without an owner-supplied token (`MNEMA_ADMIN_TOKEN` / `[auth].admin_token_sha256`). On Unix loopback first start, generates a 32-byte `/dev/urandom` token at `<MNEMA_HOME>/serve.token` (`0600`); on Windows without a supplied token, refuses to start with a one-line instruction. Cross-site requests are refused via `Host`, `Origin`, `Sec-Fetch-Site`, and mandatory `Content-Type: application/json` for writes. Pre-lock embedder warmup and 2-permit `EmbedGate` returning `429 Too Many Requests` under burst overload.
 - **`mnema view` (`127.0.0.1:4191` default):**
   - Strictly read-only: uses `MnemaStore::open_readonly` (zero writes, zero `store.lock`, zero embedder loading; works on `0o555` directories), accepts only `GET` and `HEAD`.
-  - Security: 64-hex cryptographic launch token exchanged at `/auth?token=...` for an `HttpOnly; SameSite=Strict; Path=/` cookie verified via `ct_eq`, loopback `HostGuard`, fresh per-request CSP nonce (`script-src 'nonce-...'`), and pure DOM `createElement` / `textContent` rendering (zero `innerHTML`).
+  - Security: localhost-only launch token (32-byte OS CSPRNG on Unix, or explicit `MNEMA_VIEW_TOKEN` >= 16 chars required on Windows; never falls back to weak RNG) exchanged at `/auth?token=...` for an `HttpOnly; SameSite=Strict; Path=/` cookie verified via `ct_eq`, loopback `HostGuard`, fresh per-request CSP nonce (`script-src 'nonce-...'`), and pure DOM `createElement` / `textContent` rendering (zero `innerHTML`).
 
 ### Inside IronAdamant / Mem-Harness (Backend #12 -- Zero Overlap)
 

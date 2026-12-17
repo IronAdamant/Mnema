@@ -1,19 +1,20 @@
-//! Safe OS-tool probing, bounded-deadline subprocess execution with cleared
-//! environment, and stdin-only `curl -K -` HTTP invocation pinned via SSRF resolution.
+//! Safe OS-tool probing and bounded-deadline subprocess execution with a cleared
+//! environment and process-tree termination.
 
 use std::env;
 use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::crypto::random_hex;
 use super::json::JsonValue;
-use super::ssrf::validate_and_resolve;
 
 /// Execution/probe outcome recorded in a tool ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,27 +150,154 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn drain_capped<R: Read>(mut reader: R, max_output: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() < max_output {
-                    let take = (max_output - out.len()).min(n);
-                    out.extend_from_slice(&buf[..take]);
+struct StdinWriter {
+    done_rx: mpsc::Receiver<()>,
+    handle: thread::JoinHandle<()>,
+}
+
+impl StdinWriter {
+    fn spawn<W: Write + Send + 'static>(mut pipe: W, owned: Vec<u8>) -> Self {
+        let (tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = pipe.write_all(&owned);
+            let _ = pipe.flush();
+            let _ = tx.send(());
+        });
+        Self { done_rx, handle }
+    }
+
+    fn finish_by(self, deadline: Instant) -> bool {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let finished = if wait.is_zero() {
+            self.done_rx.try_recv().is_ok()
+        } else {
+            self.done_rx.recv_timeout(wait).is_ok()
+        };
+        if finished {
+            let _ = self.handle.join();
+        }
+        finished
+    }
+}
+
+struct PipeCapture {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done_rx: mpsc::Receiver<()>,
+    handle: thread::JoinHandle<()>,
+}
+
+impl PipeCapture {
+    fn spawn<R: Read + Send + 'static>(mut reader: R, max_output: usize) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&buf);
+        let (tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = shared.lock() {
+                            if guard.len() < max_output {
+                                let take = (max_output - guard.len()).min(n);
+                                guard.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                        // Continue draining so the child never blocks on a full pipe.
+                    }
+                    Err(_) => break,
                 }
-                // Continue draining so the child never blocks on a full pipe.
             }
-            Err(_) => break,
+            let _ = tx.send(());
+        });
+        Self {
+            buf,
+            done_rx,
+            handle,
         }
     }
-    out
+
+    /// Waits for EOF up to `until`; returns `(captured_bytes, reached_eof)`.
+    /// Never calls an unbounded `join()` past `until`.
+    fn finish_by(self, until: Instant) -> (Vec<u8>, bool) {
+        let wait = until.saturating_duration_since(Instant::now());
+        let finished = if wait.is_zero() {
+            self.done_rx.try_recv().is_ok()
+        } else {
+            self.done_rx.recv_timeout(wait).is_ok()
+        };
+        if finished {
+            let _ = self.handle.join();
+        }
+        let bytes = self.buf.lock().map(|g| g.clone()).unwrap_or_default();
+        (bytes, finished)
+    }
+}
+
+fn run_kill_helper_bounded(mut cmd: Command, max_wait: Duration) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut helper) = cmd.spawn() {
+        let stop_at = Instant::now() + max_wait;
+        loop {
+            match helper.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= stop_at {
+                        let _ = helper.kill();
+                        let _ = helper.wait();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    let _ = helper.kill();
+                    let _ = helper.wait();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn kill_process_tree(pid: u32, child: Option<&mut Child>) {
+    #[cfg(windows)]
+    {
+        let taskkill = env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("taskkill"));
+        let mut cmd = Command::new(taskkill);
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+        run_kill_helper_bounded(cmd, Duration::from_millis(500));
+    }
+    #[cfg(unix)]
+    {
+        let pgid_arg = format!("-{pid}");
+        let mut cmd = Command::new("kill");
+        cmd.args(["-KILL", &pgid_arg]);
+        run_kill_helper_bounded(cmd, Duration::from_millis(300));
+    }
+    if let Some(c) = child {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
 }
 
 /// Runs `bin` with a cleared environment (`env_clear()` + minimal `PATH` + explicit
 /// `env_allowlist`), capped stdout/stderr readers, and a hard wall-clock deadline.
+///
+/// Every exit path (normal exit, timeout, early-exiting parent whose grandchild keeps
+/// stdout/stderr open, or `try_wait` error) bounds pipe draining to `timeout` and never
+/// blocks in an unbounded thread join past the deadline.
+///
+/// On Unix, the child starts in its own process group (`process_group(0)`) and timeout
+/// sends `SIGKILL` to `-pgid`. On Windows (pure `std`, `#![forbid(unsafe_code)]`, no
+/// Win32 Job Object FFI), timeout runs `taskkill /F /T /PID <pid>` (bounded) followed
+/// by `Child::kill()`; in restricted sandboxes where `taskkill` is blocked, the direct
+/// child is still terminated and the call returns on time, though detached grandchildren
+/// may outlive the timeout.
 pub fn run_with_deadline(
     bin: &str,
     args: &[&str],
@@ -210,6 +338,13 @@ pub fn run_with_deadline(
         cmd.env(k, v);
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the child in its own process group so timeout kills every descendant.
+        cmd.process_group(0);
+    }
+
     cmd.stdin(if stdin_data.is_some() {
         Stdio::piped()
     } else {
@@ -226,27 +361,25 @@ pub fn run_with_deadline(
         };
         OsToolError::new(state, format!("failed to spawn '{bin}': {e}"))
     })?;
+    let pid = child.id();
 
-    let stdin_handle = if let Some(data) = stdin_data {
-        let owned = data.to_vec();
-        child.stdin.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let _ = pipe.write_all(&owned);
-                let _ = pipe.flush();
-            })
-        })
+    let stdin_writer = if let Some(data) = stdin_data {
+        child
+            .stdin
+            .take()
+            .map(|pipe| StdinWriter::spawn(pipe, data.to_vec()))
     } else {
         None
     };
 
-    let stdout_handle = child
+    let stdout_cap = child
         .stdout
         .take()
-        .map(|pipe| thread::spawn(move || drain_capped(pipe, max_output)));
-    let stderr_handle = child
+        .map(|pipe| PipeCapture::spawn(pipe, max_output));
+    let stderr_cap = child
         .stderr
         .take()
-        .map(|pipe| thread::spawn(move || drain_capped(pipe, max_output)));
+        .map(|pipe| PipeCapture::spawn(pipe, max_output));
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -256,33 +389,49 @@ pub fn run_with_deadline(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(pid, Some(&mut child));
                     break None;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                timed_out = true;
+                kill_process_tree(pid, Some(&mut child));
                 break None;
             }
         }
     };
 
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
-    }
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let (stdout, stderr) = if timed_out {
+        drop(stdin_writer);
+        let grace_until = Instant::now() + Duration::from_millis(50);
+        let out = stdout_cap
+            .map(|c| c.finish_by(grace_until).0)
+            .unwrap_or_default();
+        let err = stderr_cap
+            .map(|c| c.finish_by(grace_until).0)
+            .unwrap_or_default();
+        (out, err)
+    } else {
+        let stdin_ok = stdin_writer.map(|w| w.finish_by(deadline)).unwrap_or(true);
+        let (out, out_eof) = stdout_cap
+            .map(|c| c.finish_by(deadline))
+            .unwrap_or((Vec::new(), true));
+        let (err, err_eof) = stderr_cap
+            .map(|c| c.finish_by(deadline))
+            .unwrap_or((Vec::new(), true));
+        if !stdin_ok || !out_eof || !err_eof {
+            // Child exited early while a descendant still held a pipe open past deadline.
+            timed_out = true;
+            kill_process_tree(pid, None);
+        }
+        (out, err)
+    };
 
-    let exit_code = match exit_status {
-        Some(s) => s.code().unwrap_or(-1),
-        None => -1,
+    let exit_code = if timed_out {
+        -1
+    } else {
+        exit_status.and_then(|s| s.code()).unwrap_or(-1)
     };
 
     Ok(ToolOutput {
@@ -293,245 +442,19 @@ pub fn run_with_deadline(
     })
 }
 
-fn escape_curl_config_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\0' => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Builds a safe `curl -K -` stdin configuration block, escaping `"`, `\`, `\n`,
-/// and `\r` so secrets and headers NEVER appear on `argv` and cannot inject extra
-/// config directives.
-pub fn build_curl_stdin_config(
-    method: &str,
-    url: &str,
-    headers: &[(&str, &str)],
-    resolve_pin: Option<&str>,
-    max_time_secs: u64,
-) -> String {
-    let mut cfg = String::new();
-    cfg.push_str("request = \"");
-    cfg.push_str(&escape_curl_config_str(method));
-    cfg.push_str("\"\n");
-
-    cfg.push_str("url = \"");
-    cfg.push_str(&escape_curl_config_str(url));
-    cfg.push_str("\"\n");
-
-    cfg.push_str("max-time = \"");
-    cfg.push_str(&max_time_secs.to_string());
-    cfg.push_str("\"\n");
-
-    if let Some(pin) = resolve_pin {
-        cfg.push_str("resolve = \"");
-        cfg.push_str(&escape_curl_config_str(pin));
-        cfg.push_str("\"\n");
-    }
-
-    for (k, v) in headers {
-        cfg.push_str("header = \"");
-        cfg.push_str(&escape_curl_config_str(k));
-        cfg.push_str(": ");
-        cfg.push_str(&escape_curl_config_str(v));
-        cfg.push_str("\"\n");
-    }
-
-    cfg
-}
-
-struct TempBodyGuard {
-    path: PathBuf,
-}
-
-impl TempBodyGuard {
-    fn create(bytes: &[u8]) -> Result<Self, OsToolError> {
-        let filename = format!("velum-curl-body-{}.bin", random_hex(12));
-        let path = env::temp_dir().join(filename);
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&path).map_err(|e| {
-            OsToolError::new(
-                ToolLedgerState::Fail,
-                format!("failed to create temp request body file: {e}"),
-            )
-        })?;
-        file.write_all(bytes).map_err(|e| {
-            let _ = fs::remove_file(&path);
-            OsToolError::new(
-                ToolLedgerState::Fail,
-                format!("failed to write temp request body: {e}"),
-            )
-        })?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for TempBodyGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn is_http_header_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// Executes an HTTP/HTTPS request via `curl -K -` after SSRF validation and DNS IP pinning.
-///
-/// Security invariants:
-/// - URL and ALL resolved IPs are verified via [`super::ssrf::validate_and_resolve`].
-/// - Redirects are disabled (`--max-redirs 0`).
-/// - Headers (including `Authorization: Bearer ...`) and URLs are passed exclusively
-///   over stdin (`-K -`), NEVER on process `argv`.
-pub fn curl_request(
-    method: &str,
-    url: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    allow_loopback: bool,
-    timeout: Duration,
-    max_output: usize,
-) -> Result<ToolOutput, OsToolError> {
-    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') {
-        return Err(OsToolError::new(
-            ToolLedgerState::Fail,
-            "invalid HTTP method",
-        ));
-    }
-    for (k, v) in headers {
-        if k.is_empty()
-            || !k.bytes().all(is_http_header_tchar)
-            || v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        {
-            return Err(OsToolError::new(
-                ToolLedgerState::Fail,
-                "invalid HTTP header name or value",
-            ));
-        }
-    }
-
-    let resolved = validate_and_resolve(url, allow_loopback)
-        .map_err(|e| OsToolError::new(ToolLedgerState::Fail, format!("ssrf blocked: {e}")))?;
-
-    let resolve_pin = if resolved.addr.is_ipv6() {
-        format!(
-            "{}:{}:[{}]",
-            resolved.host,
-            resolved.port,
-            resolved.addr.ip()
-        )
-    } else {
-        resolved.curl_resolve_arg()
-    };
-
-    let max_time_secs = timeout.as_secs().max(1);
-    let mut config =
-        build_curl_stdin_config(method, url, headers, Some(&resolve_pin), max_time_secs);
-
-    let _temp_guard = if let Some(payload) = body {
-        // Never inline payloads starting with `@` (curl's `--data-binary @file` local-file
-        // read sigil) or containing NUL bytes; route them through a 0o600 temp file instead.
-        let utf8_inline = if !payload.contains(&0) && !payload.starts_with(b"@") {
-            std::str::from_utf8(payload).ok()
-        } else {
-            None
-        };
-        if let Some(text) = utf8_inline {
-            config.push_str("data-binary = \"");
-            config.push_str(&escape_curl_config_str(text));
-            config.push_str("\"\n");
-            None
-        } else {
-            let guard = TempBodyGuard::create(payload)?;
-            let p = guard.path.to_string_lossy().into_owned();
-            config.push_str("data-binary = \"@");
-            config.push_str(&escape_curl_config_str(&p));
-            config.push_str("\"\n");
-            Some(guard)
-        }
-    } else {
-        None
-    };
-
-    run_with_deadline(
-        "curl",
-        &[
-            "--silent",
-            "--show-error",
-            "--fail-with-body",
-            "--max-redirs",
-            "0",
-            "-K",
-            "-",
-        ],
-        Some(config.as_bytes()),
-        timeout,
-        max_output,
-        &[],
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn curl_config_escapes_special_chars_single_line() {
-        let cfg = build_curl_stdin_config(
-            "POST",
-            "https://api.example.com/v1",
-            &[("Authorization", "Bearer sec\"ret\\tok\r\noutput = /tmp/pwn")],
-            Some("api.example.com:443:93.184.216.34"),
-            15,
-        );
-        assert!(cfg.contains("request = \"POST\"\n"));
-        assert!(cfg.contains("resolve = \"api.example.com:443:93.184.216.34\"\n"));
-        assert!(cfg.contains(
-            "header = \"Authorization: Bearer sec\\\"ret\\\\tok\\r\\noutput = /tmp/pwn\"\n"
-        ));
-        assert!(!cfg.lines().any(|l| l.starts_with("output")));
-    }
-
-    #[test]
     fn ledger_entry_serializes() {
         let entry = ToolLedgerEntry {
-            tool: "curl".to_string(),
+            tool: "git".to_string(),
             state: ToolLedgerState::NotInstalled,
             detail: "missing from PATH".to_string(),
         };
         let j = entry.to_json();
-        assert_eq!(j.get("tool").and_then(JsonValue::as_str), Some("curl"));
+        assert_eq!(j.get("tool").and_then(JsonValue::as_str), Some("git"));
         assert_eq!(
             j.get("state").and_then(JsonValue::as_str),
             Some("not_installed")

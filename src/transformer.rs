@@ -14,7 +14,7 @@ use std::path::Path;
 use std::thread;
 
 use crate::vec_index::l2_normalize;
-use crate::velum::crypto::{ct_eq, random_hex, sha256};
+use crate::velum::crypto::{ct_eq, id_hex, sha256};
 
 pub const MLLM_MAGIC: &[u8; 4] = b"MLLM";
 pub const MLLM_VERSION: u32 = 1;
@@ -1350,7 +1350,7 @@ impl QuantizedTransformer {
         let bytes = self.to_mllm_bytes();
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| format!("failed to create mllm dir: {e}"))?;
-        let tmp = parent.join(format!("model.mllm.{}.tmp", random_hex(8)));
+        let tmp = parent.join(format!("model.mllm.{}.tmp", id_hex(8)));
         {
             let mut f = OpenOptions::new()
                 .write(true)

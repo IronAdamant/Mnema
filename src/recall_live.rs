@@ -378,11 +378,11 @@ fn resolve_active_project_root(explicit: Option<&Path>) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::embedder::LexicalHashEmbedder;
-    use crate::velum::crypto::random_hex;
+    use crate::velum::crypto::id_hex;
 
     #[test]
     fn live_reader_finds_relatum_rule_and_libellus_note_without_sync() {
-        let dir = std::env::temp_dir().join(format!("mnema-live-reader-{}", random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("mnema-live-reader-{}", id_hex(6)));
         let swarmnotes = dir.join(".swarmnotes").join("rules");
         let libellus = dir.join(".libellus").join("notes");
         std::fs::create_dir_all(&swarmnotes).unwrap();

@@ -20,8 +20,8 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 - `src/bin/mnema_mcp.rs` - `mnema-mcp` stdio JSON-RPC 2.0 MCP server binary (`#![forbid(unsafe_code)]`).
 - `src/bin/mnema_serve.rs` - `mnema-serve` warm HTTP daemon binary (`#![forbid(unsafe_code)]`).
 
-### Embedded Velum Core (`src/velum/`, 12 `.rs` files - DO NOT EDIT!)
-- `src/velum/{mod,crypto,deflate,fence,http,json,mcp,os_tools,privacy,ssrf,toml,unicode}.rs` - Verbatim copy of `Velum/src/velum_core/` pinned to stamp `4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae` (`VELUM_EXPECTED_STAMP` in `src/types.rs`, verified by `tests/velum_copy.rs`).
+### Embedded Velum Core (`src/velum/`, 32 `.rs` files - DO NOT EDIT!)
+- `src/velum/*.rs` (32 modules: `mod`, `crypto`, `deflate*`, `fence`, `http*`, `json*`, `mcp*`, `os_tools`, `privacy*`, `ssrf`, `stamp`, `toml*`, `unicode*`) - Verbatim copy of `Velum/src/velum_core/` pinned to stamp `352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8` (`VELUM_EXPECTED_STAMP` in `src/types.rs`, verified by `tests/velum_copy.rs`).
 
 ### Engine & Retrieval (`src/`)
 - `src/types.rs` - Schema v1 domain types (`SCHEMA_VERSION = 1`, `VELUM_EXPECTED_STAMP`, `MemoryType` with per-type recency half-life `tau`, `TrustTier`, `AuthorType`, `SourceType`, `EdgeType`, `RecallStrategy`, `WriteSafety`, `RecallBoostConfig`, `WritePolicyConfig`, `AdminPolicyConfig`, `StoreSnapshot`).
@@ -49,7 +49,7 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 - `src/mcp_groups.rs` - `MNEMA_TOOLS` / `MNEMA_DISABLE` tool-group filtering (`core` always on; unknown name exits 2 with a one-line error).
 - `src/mcp_validate.rs` & `src/mcp_format.rs` - Strict parameter validation (unknown params, ISO-8601/epoch timestamps, typed booleans) and lean compact JSON formatting (600-char per-hit / 12,000-char total caps).
 - `src/serve_auth.rs` & `src/server.rs` - `MnemaDaemon` (`mnema-serve`): 12 HTTP routes, mandatory Bearer auth on every route, non-loopback refusal without token, Unix `/dev/urandom` first-start token (`0600`) / Windows explicit-token requirement, `Host`/`Origin`/`Sec-Fetch-Site` CSRF guard, `application/json` write requirement, 2-permit `EmbedGate` (`429`), `GET /store` identity hash.
-- `src/viewer.rs` - `ViewerServer` (`mnema view`): strictly read-only (`open_readonly`, `GET`/`HEAD` only, zero `store.lock`), 64-hex launch token -> `HttpOnly; SameSite=Strict; Path=/` cookie, per-request CSP nonce, pure DOM `createElement`/`textContent` (zero `innerHTML`).
+- `src/viewer.rs` - `ViewerServer` (`mnema view`): strictly read-only (`open_readonly`, `GET`/`HEAD` only, zero `store.lock`), localhost-only launch token (OS CSPRNG on Unix or explicit `MNEMA_VIEW_TOKEN` >= 16 chars on Windows) -> `HttpOnly; SameSite=Strict; Path=/` cookie, per-request CSP nonce, pure DOM `createElement`/`textContent` (zero `innerHTML`).
 - `src/cli.rs` - 27 CLI subcommands + `MNEMA_SERVER_URL` identity-checked auto-proxy + `doctor` / `ready --json` / `connect`.
 - `tests/` - `zero_deps.rs`, `velum_copy.rs`, `npm_versions.rs`, `integration.rs`, `adversarial_samples.rs` (hermetic), `round6_regressions.rs`.
 
@@ -58,7 +58,7 @@ Mnema is **Mem-Harness Backend #12**: the cross-project, bitemporal, zero-depend
 1. **Zero external crates:** `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` empty, no `[target.*]`, `Cargo.lock == 1` (`mnema`). Enforced by `tests/zero_deps.rs`.
 2. **No unsafe code:** `#![forbid(unsafe_code)]` on `src/lib.rs`, `src/main.rs`, `src/bin/mnema_mcp.rs`, `src/bin/mnema_serve.rs`.
 3. **Rust 1.83 MSRV:** Pinned via `rust-toolchain.toml` (`1.83.0`) and `Cargo.toml` (`rust-version = "1.83"`).
-4. **Verbatim Velum core:** Never edit `src/velum/*.rs` directly. Stamp must match `VELUM_EXPECTED_STAMP = "4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae"` (`tests/velum_copy.rs`).
+4. **Verbatim Velum core:** Never edit `src/velum/*.rs` directly. Stamp must match `VELUM_EXPECTED_STAMP = "352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8"` (`tests/velum_copy.rs`).
 5. **Fail-closed config & verbatim write safety:**
    - `mnema.toml` missing any required `[write]`, `[import]`, or `[recall_boost]` key MUST fail closed (`ConfigError`).
    - Project config MUST pass through `velum::toml::strip_untrusted_project_keys`.
@@ -102,4 +102,4 @@ Hermetic test suite green on Windows and Linux clippy checks, `0` clippy warning
 - **Room map keying invariant:** `StoreSnapshot::rooms` MUST always be keyed by canonical `room.name` across WAL replay, snapshot load, and NDJSON import (never by `room.id` UUID).
 - **Never hold the store mutex while embedding:** `mnema-serve` acquires an `EmbedGate` permit (`DEFAULT_EMBED_PERMITS = 2`) and computes embeddings BEFORE locking `LockedEngine` so slow models never stall reads.
 - **Tombstone permanence:** Phase 6 Dream pruning MUST NEVER delete `rejected_values` tombstones, `timeline` entries, or `skill_ledger` records.
-- **Updating embedded Velum:** Always copy all 12 files from a tagged `Velum/src/velum_core/`, update `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verify with both `cargo test --locked` and `velum embed-check src/velum`.
+- **Updating embedded Velum:** Always copy all 32 files from a tagged `Velum/src/velum_core/`, update `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verify with both `cargo test --locked` and `velum embed-check src/velum`.

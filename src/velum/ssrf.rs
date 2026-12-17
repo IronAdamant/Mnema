@@ -17,9 +17,19 @@ pub struct ResolvedTarget {
 }
 
 impl ResolvedTarget {
-    /// Formats a `host:port:ip` argument suitable for `curl --resolve`.
+    /// Formats a `host:port:ip` argument suitable for `curl --resolve`,
+    /// bracketing IPv6 literal hosts and IPv6 target addresses.
     pub fn curl_resolve_arg(&self) -> String {
-        format!("{}:{}:{}", self.host, self.port, self.addr.ip())
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let ip = match self.addr.ip() {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        format!("{host}:{}:{ip}", self.port)
     }
 }
 
@@ -152,10 +162,9 @@ fn is_blocked_ipv6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
         return is_blocked_ipv4(v4, allow_loopback);
     }
 
-    // RFC 8215 Local-Use NAT64 prefix: 64:ff9b:1::/48
+    // RFC 8215 Local-Use NAT64 prefix: 64:ff9b:1::/48 is blocked unconditionally.
     if s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001 {
-        let v4 = ipv4_from_two_segments(s6, s7);
-        return is_blocked_ipv4(v4, allow_loopback);
+        return true;
     }
 
     // 2002::/16 (6to4 embedding IPv4 in segments 1..=2)
@@ -190,7 +199,7 @@ fn is_blocked_ipv6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
 /// Returns `true` if `host` is a blocked cloud-metadata, internal, or loopback hostname.
 pub fn is_blocked_hostname(host: &str, allow_loopback: bool) -> bool {
     let trimmed = host.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.is_ascii() {
         return true;
     }
     if trimmed
@@ -200,26 +209,31 @@ pub fn is_blocked_hostname(host: &str, allow_loopback: bool) -> bool {
         return true;
     }
 
-    // Unwrap optional IPv6 brackets and strip trailing FQDN dots.
-    let unwrapped = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        &trimmed[1..trimmed.len() - 1]
+    // Strip trailing FQDN dots first, then unwrap optional IPv6 brackets.
+    let no_dots = trimmed.trim_end_matches('.');
+    let unwrapped = if no_dots.starts_with('[') && no_dots.ends_with(']') && no_dots.len() >= 2 {
+        &no_dots[1..no_dots.len() - 1]
     } else {
-        trimmed
+        no_dots
     };
     let normalized = unwrapped.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty() {
         return true;
     }
 
-    // Direct IP literal check.
+    // Direct IP literal check (standard IPv4/IPv6 plus BSD non-dotted decimal/octal/hex IPv4).
     if let Ok(ip) = normalized.parse::<IpAddr>() {
         return is_blocked_ip(ip, allow_loopback);
+    }
+    if let Some(v4) = parse_non_dotted_ipv4(&normalized) {
+        return is_blocked_ip(IpAddr::V4(v4), allow_loopback);
     }
 
     // Loopback aliases.
     if normalized == "localhost"
         || normalized.ends_with(".localhost")
         || normalized == "localhost.localdomain"
+        || normalized.ends_with(".localhost.localdomain")
         || normalized == "ip6-localhost"
         || normalized == "ip6-loopback"
     {
@@ -240,6 +254,57 @@ pub fn is_blocked_hostname(host: &str, allow_loopback: bool) -> bool {
     }
 
     false
+}
+
+fn parse_ipv4_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return u32::from_str_radix(part, 8).ok();
+    }
+    part.parse::<u32>().ok()
+}
+
+/// Parses BSD `inet_aton` IPv4 forms (`2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`).
+fn parse_non_dotted_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = [0u32; 4];
+    for (idx, part) in parts.iter().enumerate() {
+        vals[idx] = parse_ipv4_part(part)?;
+    }
+    let ip_u32 = match parts.len() {
+        1 => vals[0],
+        2 => {
+            if vals[0] > 0xff || vals[1] > 0x00ff_ffff {
+                return None;
+            }
+            (vals[0] << 24) | vals[1]
+        }
+        3 => {
+            if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | vals[2]
+        }
+        4 => {
+            if vals.iter().any(|&v| v > 0xff) {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(ip_u32))
 }
 
 /// Validates HTTP/HTTPS URL syntax and returns `(scheme, host, port, path_and_query)`.
@@ -356,6 +421,11 @@ fn validate_host_chars(raw: &str) -> Result<String, SsrfError> {
     if raw.is_empty() {
         return Err(SsrfError::new("URL host is empty"));
     }
+    if !raw.is_ascii() {
+        return Err(SsrfError::new(
+            "URL host must contain only ASCII characters",
+        ));
+    }
     if raw
         .bytes()
         .any(|b| b == b'[' || b == b']' || b == b'%' || b <= 0x20 || b == 0x7f)
@@ -466,6 +536,8 @@ mod tests {
             ("64:ff9b::93.184.216.34", false, false),
             ("64:ff9b:1::169.254.169.254", true, true),
             ("64:ff9b:1::192.168.1.1", true, true),
+            ("64:ff9b:1:a9fe:a9:fe00:800:1", true, true),
+            ("64:ff9b:1::93.184.216.34", true, true),
             ("2606:4700:4700::1111", false, false),
         ];
         for (addr, exp_no_lb, exp_lb) in cases {
@@ -482,6 +554,20 @@ mod tests {
         assert!(validate_url_syntax("http://example.com/\r\nX: y").is_err());
         assert!(validate_url_syntax("http://example.com/ a").is_err());
         assert!(validate_url_syntax("http://evil.com\\@169.254.169.254").is_err());
+        assert!(validate_url_syntax("https://b\u{00fc}cher-pin.test/").is_err());
+        assert!(validate_and_resolve("https://b\u{00fc}cher-pin.test/", false).is_err());
+        assert!(is_blocked_hostname("b\u{00fc}cher-pin.test", true));
+        // Non-dotted IPv4 literals (decimal, octal, hex, short form).
+        for lb in ["2130706433", "0177.0.0.1", "0x7f000001", "127.1"] {
+            assert!(is_blocked_hostname(lb, false), "{lb} must block");
+            assert!(!is_blocked_hostname(lb, true), "{lb} allowed w/ loopback");
+        }
+        for priv_ip in ["0xa9fea9fe", "2852039166", "10.1", "167772161"] {
+            assert!(is_blocked_hostname(priv_ip, true), "{priv_ip} must block");
+        }
+        assert!(is_blocked_hostname("[::1].", false));
+        assert!(is_blocked_hostname("foo.localhost.localdomain", false));
+        assert!(!is_blocked_hostname("1572395042", false)); // 93.184.216.34
         let ok = validate_url_syntax("https://Example.COM:8443/v1?a=1#frag").unwrap();
         assert_eq!(
             ok,
@@ -500,5 +586,17 @@ mod tests {
         let target = validate_and_resolve("http://127.0.0.1:8080/health?x=1", true).unwrap();
         assert_eq!(target.curl_resolve_arg(), "127.0.0.1:8080:127.0.0.1");
         assert_eq!(target.path_and_query, "/health?x=1");
+
+        let v6_target = validate_and_resolve("http://[::1]:8080/health", true).unwrap();
+        assert_eq!(v6_target.curl_resolve_arg(), "[::1]:8080:[::1]");
+
+        let v6_named = ResolvedTarget {
+            scheme: "http".to_string(),
+            host: "localhost".to_string(),
+            port: 8080,
+            path_and_query: "/".to_string(),
+            addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080),
+        };
+        assert_eq!(v6_named.curl_resolve_arg(), "localhost:8080:[::1]");
     }
 }
