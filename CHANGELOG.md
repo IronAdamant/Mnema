@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-18)
 
 ### Security & HTTP Daemon Hardening
 - **Embedded Velum core upgrade (`src/velum/`, 32 files, stamp `352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8`):** Re-embedded full hardened Velum core (`velum embed-check` `kind=full`, UTF-8-safe Bearer header parsing, faster SHA-256, `stamp.rs`, expanded privacy redaction, zero `curl_request`). Migrated non-secret temporary/ID callers from `random_hex` to `id_hex`; updated `mnema view` (`src/viewer.rs`) to use OS CSPRNG on Unix or require explicit `MNEMA_VIEW_TOKEN` (>= 16 chars) on Windows and refuse non-loopback binds (never falling back to weak RNG for auth).

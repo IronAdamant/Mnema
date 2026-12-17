@@ -3,7 +3,7 @@
   "name": "io.github.IronAdamant/mnema",
   "title": "Mnema",
   "description": "Zero-dependency bitemporal memory with keyword and fuzzy-word recall and live read-only Mem-Harness tandem reading.",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "repository": {
     "url": "https://github.com/IronAdamant/Mnema",
     "source": "github"
@@ -13,7 +13,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@iron_adamant/mnema",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "runtimeHint": "npx",
       "packageArguments": [
         {
