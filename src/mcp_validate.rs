@@ -43,7 +43,7 @@ pub fn reject_unknown_params(
         JsonValue::Null => Ok(()),
         JsonValue::Object(entries) => {
             for (k, _) in entries {
-                if !allowed.iter().any(|&a| a == k.as_str()) {
+                if !allowed.contains(&k.as_str()) {
                     return Err(format!(
                         "unknown parameter '{k}' for {tool_name}; valid parameters: {}",
                         allowed.join(", ")
