@@ -1349,8 +1349,12 @@ fn adv6_readonly_tandem_federated_recall_zero_foreign_writes() {
         let real_home = temp_dir("tandem-real-cobol");
         let _g_real = Cleanup(real_home.clone());
         let mut real_store = MnemaStore::open(&real_home).expect("open real tandem store");
-        let report = sync_tandem(&mut real_store, embedder.as_ref(), &[cobol_root.clone()])
-            .expect("sync hermetic wikifier root");
+        let report = sync_tandem(
+            &mut real_store,
+            embedder.as_ref(),
+            std::slice::from_ref(&cobol_root),
+        )
+        .expect("sync hermetic wikifier root");
 
         let mut post_stamps = Vec::new();
         for sub in [".wikifier", "journal", "file_health.md"] {
