@@ -4,8 +4,10 @@ use super::privacy::{tick, Span};
 use super::privacy_context_eval::{classify_sensitive_ident, should_redact_context_value};
 use super::privacy_tokens_helpers::{escape_len_at, exact_sentinel_len_at, MAX_QUOTE_BACKSLASHES};
 
-/// 5 unescaped quote kinds plus escaped `"` and `'` for 1..=MAX_QUOTE_BACKSLASHES.
-const QUOTE_KINDS: usize = 5 + 2 * MAX_QUOTE_BACKSLASHES;
+/// 7 unescaped quote kinds (incl. `"""`/`'''`) plus escaped `"` and `'` for 1..=MAX_QUOTE_BACKSLASHES.
+const QUOTE_KINDS: usize = 7 + 2 * MAX_QUOTE_BACKSLASHES;
+/// Maximum byte span scanned for a closing triple quote (`"""` / `'''`).
+const MAX_TRIPLE_QUOTE_SCAN: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SecretKind {
@@ -35,6 +37,7 @@ impl SecretKind {
 
 enum CloseQuote {
     Literal(&'static str),
+    Triple(&'static [u8]),
     Escaped { backslashes: usize, quote: u8 },
 }
 
@@ -308,68 +311,59 @@ fn overlaps_any(covered: &[Span], start: usize, end: usize) -> bool {
 
 fn starts_with_open_quote(input: &str, pos: usize) -> Option<OpenQuote> {
     let rest = input.get(pos..)?;
-    if rest.starts_with('"') {
-        Some(OpenQuote {
+    if rest.starts_with("\"\"\"") {
+        return Some(OpenQuote {
             q_idx: 0,
-            open_len: 1,
-            close: CloseQuote::Literal("\""),
-        })
-    } else if rest.starts_with('\'') {
-        Some(OpenQuote {
+            open_len: 3,
+            close: CloseQuote::Triple(b"\"\"\""),
+        });
+    }
+    if rest.starts_with("'''") {
+        return Some(OpenQuote {
             q_idx: 1,
-            open_len: 1,
-            close: CloseQuote::Literal("'"),
-        })
-    } else if rest.starts_with('`') {
-        Some(OpenQuote {
-            q_idx: 2,
-            open_len: 1,
-            close: CloseQuote::Literal("`"),
-        })
-    } else if rest.starts_with('\u{201C}') {
-        Some(OpenQuote {
-            q_idx: 3,
-            open_len: '\u{201C}'.len_utf8(),
-            close: CloseQuote::Literal("\u{201D}"),
-        })
-    } else if rest.starts_with('\u{2018}') {
-        Some(OpenQuote {
-            q_idx: 4,
-            open_len: '\u{2018}'.len_utf8(),
-            close: CloseQuote::Literal("\u{2019}"),
-        })
-    } else if rest.starts_with('\\') {
+            open_len: 3,
+            close: CloseQuote::Triple(b"'''"),
+        });
+    }
+    const LITERALS: &[(&str, &str)] = &[
+        ("\"", "\""),
+        ("'", "'"),
+        ("`", "`"),
+        ("\u{201C}", "\u{201D}"),
+        ("\u{2018}", "\u{2019}"),
+    ];
+    for (idx, &(open, close)) in LITERALS.iter().enumerate() {
+        if rest.starts_with(open) {
+            return Some(OpenQuote {
+                q_idx: 2 + idx,
+                open_len: open.len(),
+                close: CloseQuote::Literal(close),
+            });
+        }
+    }
+    if rest.starts_with('\\') {
         let bytes = rest.as_bytes();
         let mut bs = 0usize;
         while bs < bytes.len() && bytes[bs] == b'\\' && bs < MAX_QUOTE_BACKSLASHES {
             bs += 1;
         }
         if bs > 0 && bs < bytes.len() {
-            match bytes[bs] {
-                b'"' => Some(OpenQuote {
-                    q_idx: 5 + (bs - 1),
-                    open_len: bs + 1,
-                    close: CloseQuote::Escaped {
-                        backslashes: bs,
-                        quote: b'"',
-                    },
-                }),
-                b'\'' => Some(OpenQuote {
-                    q_idx: 5 + MAX_QUOTE_BACKSLASHES + (bs - 1),
-                    open_len: bs + 1,
-                    close: CloseQuote::Escaped {
-                        backslashes: bs,
-                        quote: b'\'',
-                    },
-                }),
-                _ => None,
-            }
-        } else {
-            None
+            let (base, quote) = match bytes[bs] {
+                b'"' => (7, b'"'),
+                b'\'' => (7 + MAX_QUOTE_BACKSLASHES, b'\''),
+                _ => return None,
+            };
+            return Some(OpenQuote {
+                q_idx: base + (bs - 1),
+                open_len: bs + 1,
+                close: CloseQuote::Escaped {
+                    backslashes: bs,
+                    quote,
+                },
+            });
         }
-    } else {
-        None
     }
+    None
 }
 
 fn find_closing_quote(
@@ -379,6 +373,25 @@ fn find_closing_quote(
 ) -> Result<(usize, usize), usize> {
     let bytes = input.as_bytes();
     match *close {
+        CloseQuote::Triple(close_bytes) => {
+            let max_end = bytes.len().min(start.saturating_add(MAX_TRIPLE_QUOTE_SCAN));
+            let allow_escape = close_bytes[0] == b'"';
+            let mut k = start;
+            while k < max_end {
+                if allow_escape && bytes[k] == b'\\' && k + 1 < max_end {
+                    let next_len = input[k + 1..].chars().next().map_or(0, char::len_utf8);
+                    k += 1 + next_len;
+                    continue;
+                }
+                if bytes[k..max_end].starts_with(close_bytes) {
+                    tick(k + 3 - start);
+                    return Ok((k, k + 3));
+                }
+                k += 1;
+            }
+            tick(max_end - start);
+            Err(max_end)
+        }
         CloseQuote::Literal(close_str) => {
             let close_bytes = close_str.as_bytes();
             let mut k = start;

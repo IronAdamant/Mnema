@@ -6,7 +6,7 @@ use crate::velum::json::JsonValue;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const VELUM_EXPECTED_STAMP: &str =
-    "352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8";
+    "b69971e0c5502ac9048d9025aab92a94e30da5690e5231939d9045734ce78e6d";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryType {

@@ -978,11 +978,11 @@ fn adv4_bitemporal_option_c_torn_wal_crash_and_room_persistence() {
         (v1.id, v2.id, all_ids)
     };
 
-    // Physically corrupt `state.wal` with:
-    // 1. A complete-length frame whose CRC32C footer is flipped (corrupt checksum!)
-    // 2. Followed by a truncated half-written frame!
+    // Physically corrupt `state.wal` with a CRC32C-corrupted frame -> MUST fail closed
+    // without truncating or wiping committed history (MN-P2-1)!
     let wal_path = home.join("state.wal");
     let clean_wal_len = fs::metadata(&wal_path).expect("stat wal").len();
+    let clean_wal_bytes = fs::read(&wal_path).expect("read clean wal");
     {
         let payload = br#"{"lsn":9999,"op":"corrupt","delta":{"memories_delete":["all"]}}"#;
         let mut bad_frame = Vec::new();
@@ -992,17 +992,41 @@ fn adv4_bitemporal_option_c_torn_wal_crash_and_room_persistence() {
         let bad_crc = crc32c(&bad_frame) ^ 0xDEAD_BEEF; // deliberately corrupted CRC32C!
         bad_frame.extend_from_slice(&bad_crc.to_le_bytes());
 
-        // Also append a truncated partial frame header + half JSON.
-        bad_frame.extend_from_slice(b"MWAL\xff\x00\x00\x00{\"lsn\":10000,\"half\":true");
-
         let mut f = OpenOptions::new()
             .append(true)
             .open(&wal_path)
             .expect("open wal append");
-        f.write_all(&bad_frame).expect("append corrupted WAL tail");
-        f.sync_data().expect("sync corrupt tail");
+        f.write_all(&bad_frame).expect("append corrupted WAL frame");
+        f.sync_data().expect("sync corrupt frame");
     }
-    let corrupt_wal_len = fs::metadata(&wal_path).expect("stat corrupt wal").len();
+    let crc_corrupt_len = fs::metadata(&wal_path).expect("stat corrupt wal").len();
+    assert!(crc_corrupt_len > clean_wal_len);
+    assert!(
+        MnemaStore::open_readonly(&home).is_err(),
+        "open_readonly must fail closed on CRC32C mismatch"
+    );
+    assert!(
+        MnemaStore::open(&home).is_err(),
+        "open() must fail closed on CRC32C mismatch without truncating"
+    );
+    assert_eq!(
+        fs::metadata(&wal_path).unwrap().len(),
+        crc_corrupt_len,
+        "CRC32C corruption must never be silently truncated"
+    );
+
+    // Restore clean WAL, then append a genuine power-loss truncated partial frame tail.
+    fs::write(&wal_path, &clean_wal_bytes).expect("restore clean wal");
+    {
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("open wal append");
+        f.write_all(b"MWAL\xff\x00\x00\x00{\"lsn\":10000,\"half\":true")
+            .expect("append torn WAL tail");
+        f.sync_data().expect("sync torn tail");
+    }
+    let corrupt_wal_len = fs::metadata(&wal_path).expect("stat torn wal").len();
     assert!(corrupt_wal_len > clean_wal_len);
 
     // Read-only open recovers 100% of committed memories WITHOUT mutating state.wal!
@@ -1019,7 +1043,7 @@ fn adv4_bitemporal_option_c_torn_wal_crash_and_room_persistence() {
         );
     }
 
-    // Read-write open recovers 100% of prior committed memories, heals WAL tail cleanly,
+    // Read-write open recovers 100% of prior committed memories, heals torn WAL tail cleanly,
     // preserves room keys by canonical name, and permits post-crash writes!
     let post_crash_id = {
         let mut rw = MnemaStore::open(&home).expect("rw open heals torn WAL");
@@ -1030,7 +1054,7 @@ fn adv4_bitemporal_option_c_torn_wal_crash_and_room_persistence() {
         assert_eq!(
             fs::metadata(&wal_path).unwrap().len(),
             clean_wal_len,
-            "open() must truncate torn/corrupt CRC32C tail back to last valid frame"
+            "open() must truncate torn partial WAL tail back to last valid frame"
         );
 
         // Regression test: room MUST remain keyed by canonical name after WAL replay!
@@ -1560,7 +1584,7 @@ fn adv7_mcp_security_policy_fencing_daemon_and_readonly_0555_viewer() {
     let _guard = Cleanup(home.clone());
 
     let cfg = MnemaConfig::load_or_init_home(&home).expect("init config");
-    assert_eq!(cfg.default_strategy, RecallStrategy::Vector);
+    assert_eq!(cfg.default_strategy, RecallStrategy::Hybrid);
 
     // 1. Dynamic `tools/list` strategy default updates live when config changes (`vector` -> `fusion`)!
     let mut mcp = MnemaMcpServer::open_with_embedder(
@@ -1600,7 +1624,7 @@ fn adv7_mcp_security_policy_fencing_daemon_and_readonly_0555_viewer() {
             .to_string()
     };
 
-    assert_eq!(extract_recall_default(&mcp), "vector");
+    assert_eq!(extract_recall_default(&mcp), "hybrid");
     mcp.config.default_strategy = RecallStrategy::Fusion;
     assert_eq!(
         extract_recall_default(&mcp),
@@ -1610,7 +1634,7 @@ fn adv7_mcp_security_policy_fencing_daemon_and_readonly_0555_viewer() {
 
     // Also verify on-disk mnema.toml update -> fresh config load yields "fusion".
     let updated_toml = MnemaConfig::default_toml_string().replace(
-        "default_strategy = \"vector\"",
+        "default_strategy = \"hybrid\"",
         "default_strategy = \"fusion\"",
     );
     fs::write(home.join("mnema.toml"), updated_toml).expect("rewrite mnema.toml");
@@ -1701,7 +1725,7 @@ fn adv7_mcp_security_policy_fencing_daemon_and_readonly_0555_viewer() {
             .contains("stored-data"),
         "prompt-injection breakout survived <stored-data> fencing! inner:\n{inner}"
     );
-    assert!(inner.contains("stored\\-data") || inner.contains("stored\\\\-data"));
+    assert!(inner.contains("stored_data"));
 
     drop(mcp);
 

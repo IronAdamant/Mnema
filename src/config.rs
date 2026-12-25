@@ -13,6 +13,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::embedder_http::HttpEmbedderConfig;
+use crate::synonyms::SynonymConfig;
 use crate::types::{
     AdminPolicyConfig, RecallBoostConfig, RecallStrategy, WritePolicyConfig, WriteSafety,
 };
@@ -58,6 +60,8 @@ pub struct MnemaConfig {
     pub model_path: Option<PathBuf>,
     pub ollama_url: Option<String>,
     pub ollama_model: Option<String>,
+    pub http_embedder: HttpEmbedderConfig,
+    pub synonyms: SynonymConfig,
     pub strict_floor: f64,
     pub hnsw_threshold: usize,
     pub server_bind: String,
@@ -70,7 +74,7 @@ impl MnemaConfig {
     pub fn verbatim_default(home_dir: PathBuf) -> Self {
         Self {
             home_dir,
-            default_strategy: RecallStrategy::Vector,
+            default_strategy: RecallStrategy::Hybrid,
             write_safety: WriteSafety::VERBATIM,
             recall_boost: RecallBoostConfig::VERBATIM,
             write_policy: WritePolicyConfig::default(),
@@ -80,6 +84,8 @@ impl MnemaConfig {
             model_path: None,
             ollama_url: None,
             ollama_model: None,
+            http_embedder: HttpEmbedderConfig::default(),
+            synonyms: SynonymConfig::default(),
             strict_floor: 0.50,
             hnsw_threshold: 25_000,
             server_bind: "127.0.0.1:4190".to_string(),
@@ -94,7 +100,7 @@ impl MnemaConfig {
             "# Mnema global configuration (verbatim fail-closed defaults).",
             "",
             "[recall]",
-            "default_strategy = \"vector\"",
+            "default_strategy = \"hybrid\"",
             "strict_floor = 0.50",
             "",
             "[write]",
@@ -260,6 +266,8 @@ impl MnemaConfig {
                 cfg.ollama_model = Some(s.to_string());
             }
         }
+        cfg.http_embedder = parse_http_embedder(&global_val, &cfg.ollama_url, &cfg.ollama_model)?;
+        cfg.synonyms = SynonymConfig::parse_from_toml(&merged).map_err(ConfigError::new)?;
 
         if let Some(val) =
             get_path(&global_val, "server.bind").or_else(|| global_val.get("server_bind"))
@@ -315,7 +323,9 @@ impl MnemaConfig {
             let raw = fs::read_to_string(&cfg_path).map_err(|e| {
                 ConfigError::new(format!("failed to read '{}': {e}", cfg_path.display()))
             })?;
-            let (cfg, _) = Self::load_strict(&raw, None, home_dir.to_path_buf())?;
+            let (mut cfg, _) = Self::load_strict(&raw, None, home_dir.to_path_buf())?;
+            let extra_syn = SynonymConfig::load_optional_file(home_dir);
+            cfg.synonyms.merge_from(&extra_syn);
             return Ok(cfg);
         }
 
@@ -356,6 +366,15 @@ impl MnemaConfig {
         Ok(cfg)
     }
 
+    /// Ensure `home_dir/mnema.toml` exists on disk, creating the directory and default
+    /// verbatim config lazily if absent (no-op if `mnema.toml` already exists).
+    pub fn ensure_home_config(home_dir: &Path) -> Result<(), ConfigError> {
+        if home_dir.join("mnema.toml").is_file() {
+            return Ok(());
+        }
+        Self::load_or_init_home(home_dir).map(|_| ())
+    }
+
     /// Load `mnema.toml` from `home_dir` strictly read-only (never creating directories or
     /// writing `mnema.toml`), applying an optional sanitized project-local TOML overlay.
     pub fn load_home_readonly(
@@ -379,7 +398,11 @@ impl MnemaConfig {
             })?),
             _ => None,
         };
-        Self::load_strict(&global_raw, project_raw.as_deref(), home_dir.to_path_buf())
+        let (mut cfg, stripped) =
+            Self::load_strict(&global_raw, project_raw.as_deref(), home_dir.to_path_buf())?;
+        let extra_syn = SynonymConfig::load_optional_file(home_dir);
+        cfg.synonyms.merge_from(&extra_syn);
+        Ok((cfg, stripped))
     }
 
     /// Load `mnema.toml` from `home_dir` (initializing if absent) and apply an optional
@@ -402,7 +425,11 @@ impl MnemaConfig {
             })?),
             _ => None,
         };
-        Self::load_strict(&global_raw, project_raw.as_deref(), home_dir.to_path_buf())
+        let (mut cfg, stripped) =
+            Self::load_strict(&global_raw, project_raw.as_deref(), home_dir.to_path_buf())?;
+        let extra_syn = SynonymConfig::load_optional_file(home_dir);
+        cfg.synonyms.merge_from(&extra_syn);
+        Ok((cfg, stripped))
     }
 }
 
@@ -568,13 +595,92 @@ fn parse_privacy_mode(root: &TomlValue) -> Result<PrivacyMode, ConfigError> {
     }
 }
 
+fn parse_http_embedder(
+    global_val: &TomlValue,
+    ollama_url: &Option<String>,
+    ollama_model: &Option<String>,
+) -> Result<HttpEmbedderConfig, ConfigError> {
+    let mut cfg = HttpEmbedderConfig::default();
+    if let Some(val) = get_path(global_val, "embedder.enabled") {
+        cfg.enabled = as_bool_err(val, "embedder.enabled")?;
+    }
+    if let Some(val) = get_path(global_val, "embedder.endpoint_url")
+        .or_else(|| get_path(global_val, "embedder.http_url"))
+    {
+        let s = val
+            .as_str()
+            .ok_or_else(|| ConfigError::new("embedder.endpoint_url must be a string"))?;
+        if !s.trim().is_empty() {
+            cfg.endpoint_url = Some(s.trim().to_string());
+        }
+    }
+    if cfg.endpoint_url.is_none() {
+        cfg.endpoint_url = ollama_url.clone();
+    }
+    if let Some(val) = get_path(global_val, "embedder.model") {
+        let s = val
+            .as_str()
+            .ok_or_else(|| ConfigError::new("embedder.model must be a string"))?;
+        if !s.trim().is_empty() {
+            cfg.model = Some(s.trim().to_string());
+        }
+    }
+    if cfg.model.is_none() {
+        cfg.model = ollama_model.clone();
+    }
+    if let Some(val) = get_path(global_val, "embedder.dims") {
+        let n = val
+            .as_i64()
+            .ok_or_else(|| ConfigError::new("embedder.dims must be an integer"))?;
+        if n <= 0 || n > 16_384 {
+            return Err(ConfigError::new("embedder.dims must be in 1..=16384"));
+        }
+        cfg.dims = n as usize;
+    }
+    if let Some(val) = get_path(global_val, "embedder.allowed_hosts") {
+        cfg.allowed_hosts = parse_string_array(val, "embedder.allowed_hosts")?;
+    }
+    if let Some(val) = get_path(global_val, "embedder.api_key_env") {
+        let s = val
+            .as_str()
+            .ok_or_else(|| ConfigError::new("embedder.api_key_env must be a string"))?;
+        if !s.trim().is_empty() {
+            cfg.api_key_env = Some(s.trim().to_string());
+        }
+    }
+    if let Some(val) = get_path(global_val, "embedder.timeout_ms") {
+        let n = val
+            .as_i64()
+            .ok_or_else(|| ConfigError::new("embedder.timeout_ms must be an integer"))?;
+        if n <= 0 {
+            return Err(ConfigError::new("embedder.timeout_ms must be positive"));
+        }
+        cfg.timeout_ms = n as u64;
+    }
+    Ok(cfg)
+}
+
 fn strip_project_embedder_secrets(proj: &mut TomlValue, stripped: &mut Vec<String>) {
+    const EMB_BLOCKED: &[&str] = &[
+        "model_path",
+        "ollama_url",
+        "ollama_model",
+        "tier",
+        "enabled",
+        "endpoint_url",
+        "http_url",
+        "model",
+        "dims",
+        "allowed_hosts",
+        "api_key_env",
+        "timeout_ms",
+    ];
     if let TomlValue::Table(entries) = proj {
         if let Some((_, TomlValue::Table(emb))) = entries.iter_mut().find(|(k, _)| k == "embedder")
         {
             let mut kept = Vec::with_capacity(emb.len());
             for (k, v) in emb.drain(..) {
-                if k == "model_path" || k == "ollama_url" || k == "tier" {
+                if EMB_BLOCKED.contains(&k.as_str()) {
                     stripped.push(format!("embedder.{k}"));
                 } else {
                     kept.push((k, v));
@@ -584,7 +690,12 @@ fn strip_project_embedder_secrets(proj: &mut TomlValue, stripped: &mut Vec<Strin
         }
         let mut kept_root = Vec::with_capacity(entries.len());
         for (k, v) in entries.drain(..) {
-            if k == "model_path" || k == "ollama_url" || k == "embedder_tier" {
+            if k == "model_path"
+                || k == "ollama_url"
+                || k == "ollama_model"
+                || k == "embedder_tier"
+                || k == "endpoint_url"
+            {
                 stripped.push(k);
             } else {
                 kept_root.push((k, v));
@@ -771,7 +882,7 @@ hnsw_threshold = 1024
         let cfg = MnemaConfig::load_or_init_home(&dir).unwrap();
         assert_eq!(cfg.write_safety, WriteSafety::VERBATIM);
         assert_eq!(cfg.recall_boost, RecallBoostConfig::VERBATIM);
-        assert_eq!(cfg.default_strategy, RecallStrategy::Vector);
+        assert_eq!(cfg.default_strategy, RecallStrategy::Hybrid);
         assert!(dir.join("mnema.toml").exists());
 
         #[cfg(unix)]

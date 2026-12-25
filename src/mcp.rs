@@ -16,25 +16,34 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::capture::{enqueue_observation, process_capture_batch, withdraw_batch};
+use crate::capture::{enqueue_observation, process_capture_batch, withdraw_batch_with_privacy};
 use crate::config::MnemaConfig;
 use crate::docs::{
     doc_delete, doc_get, doc_list, doc_search, doc_similar, doc_upsert, DocUpsertRequest,
 };
 use crate::dream::run_dream_with_min_age;
-use crate::embedder::{build_embedder, build_embedder_readonly, Embedder};
-use crate::graph::{link_atlas, link_doc, link_memories, query_graph, related_walk};
+use crate::embedder::{build_embedder_lazy, build_embedder_readonly, Embedder};
+use crate::graph::{
+    link_atlas_with_privacy, link_doc_with_privacy, link_memories_with_privacy, query_graph,
+    related_walk,
+};
 use crate::mcp_groups::ToolSurface;
 use crate::mcp_validate::{
-    format_compact_recall_json, opt_bool, opt_f64_range, opt_str, opt_string_list,
+    format_compact_recall_json_with_verbose, opt_bool, opt_f64_range, opt_str, opt_string_list,
     opt_timestamp_ms, opt_usize_range, parse_recall_query_strict, parse_remember_request_strict,
-    reject_unknown_params, req_nonempty_str, DEFAULT_MAX_RESPONSE_CHARS, MAX_HIT_CONTENT_CHARS,
+    reject_unknown_params, req_nonempty_str, DEFAULT_COMPACT_MAX_BYTES, DEFAULT_MAX_RESPONSE_CHARS,
+    MAX_HIT_CONTENT_CHARS,
 };
 use crate::memory::{
-    conflict_candidates, forget_bulk, forget_memory, get_memory, list_contradictions,
-    list_memories, provenance_report, remember, session_audit, supersede_memory, timeline_query,
-    tombstone_add, tombstone_list, tombstone_remove, undo_contradiction, update_memory,
-    MemoryError, SessionState, UpdateMemoryRequest,
+    conflict_candidates, forget_bulk, forget_memory_with_privacy, get_memory, list_contradictions,
+    list_memories, provenance_report, redact_field, redact_tags, remember, session_audit,
+    supersede_memory_with_privacy, timeline_query, tombstone_add_with_privacy, tombstone_list,
+    tombstone_remove, undo_contradiction, update_memory, MemoryError, SessionState,
+    UpdateMemoryRequest,
+};
+use crate::project_root::{parse_mcp_project_root, resolve_project_root};
+use crate::recall_sync::{
+    mnema_store_exists_on_disk, run_recall_sync_in_memory, RecallSyncRequest,
 };
 use crate::rooms::{
     consolidate_room, create_room, link_memory_to_room, list_tags, manage_room, room_memories,
@@ -46,10 +55,13 @@ use crate::skills::{
     skill_approve, skill_list, skill_propose, skill_revert, skill_search, skill_show, skill_similar,
 };
 use crate::store::{MnemaStore, WriteLockToken};
-use crate::tandem::{default_scan_roots, sync_tandem};
+use crate::tandem::{default_scan_roots, project_slug, sync_tandem};
 use crate::types::{
     DocumentRecord, EdgeType, MemoryType, RecallQuery, RecallStrategy, SkillRecord,
 };
+use crate::velum::compact::{shape_json_items, CompactConfig};
+use crate::velum::fence::fence_stored_data;
+use crate::velum::health::HealthState;
 use crate::velum::json::JsonValue;
 use crate::velum::mcp::{
     handle_jsonrpc_line, serve_stdio, Access, ErrorClass, McpHandler, McpServerInfo, ResourceSpec,
@@ -88,7 +100,7 @@ impl MnemaMcpServer {
     ) -> Result<Self, String> {
         let embedder = match access {
             Access::ReadOnly => build_embedder_readonly(&config),
-            Access::ReadWrite => build_embedder(&config),
+            Access::ReadWrite => build_embedder_lazy(&config),
         };
         Self::open_with_embedder_and_surface(config, access, embedder, surface)
     }
@@ -120,9 +132,6 @@ impl MnemaMcpServer {
         };
         let mut search = SearchEngine::new(Arc::clone(&embedder), config.hnsw_threshold);
         search.reindex(&store.snapshot);
-        if access == Access::ReadWrite && config.home_dir.is_dir() {
-            let _ = search.verify_or_rebuild_keys_sidecar(&config.home_dir, &store.snapshot, false);
-        }
         Ok(Self {
             config,
             access,
@@ -152,6 +161,8 @@ impl MnemaMcpServer {
     }
 
     fn acquire_write_lock_and_sync(&self) -> Result<WriteLockToken, String> {
+        MnemaConfig::ensure_home_config(&self.config.home_dir)
+            .map_err(|e| format!("failed to initialize mnema home config: {e}"))?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let McpState { store, search, .. } = &mut *guard;
         let (token, reloaded) = store.lock_for_write(WRITE_LOCK_WAIT)?;
@@ -178,8 +189,8 @@ fn tool_may_write(name: &str, args: &JsonValue) -> bool {
         | "mnema_skill_propose"
         | "mnema_link"
         | "mnema_graph_edge"
-        | "mnema_capture"
-        | "mnema_dream" => true,
+        | "mnema_capture" => true,
+        "mnema_dream" => args.get("dry_run").and_then(JsonValue::as_bool) == Some(false),
         "mnema_tombstone_manage" => matches!(
             args.get("action").and_then(JsonValue::as_str),
             Some("add" | "remove")
@@ -217,9 +228,9 @@ impl McpHandler for MnemaMcpServer {
 
     fn tools(&self) -> Vec<ToolSpec> {
         let default_strat = self.config.default_strategy.as_str();
-        let mut specs = Vec::with_capacity(42);
+        let mut specs = Vec::with_capacity(43);
 
-        // --- Core & Tandem Memory (15) ---
+        // --- Core & Tandem Memory (16) ---
         specs.push(ToolSpec {
             name: "mnema_remember".to_string(),
             description: "Store a new bitemporal memory with optional atomic links, room, tags, provenance, and validity window.".to_string(),
@@ -249,6 +260,8 @@ impl McpHandler for MnemaMcpServer {
                         ], &["target"])),
                     ])),
                     ("session_id", prop_str("Optional session identifier for write-policy & audit tracking.")),
+                    ("project_root", prop_str("Optional project root directory (refuses $HOME and filesystem roots unless allow_home_root is true).")),
+                    ("allow_home_root", prop_bool("Override refusal of $HOME or filesystem roots (default false).")),
                 ],
                 &["content"],
             ),
@@ -258,10 +271,30 @@ impl McpHandler for MnemaMcpServer {
         specs.push(ToolSpec {
             name: "mnema_recall".to_string(),
             description: format!(
-                "Keyword and fuzzy-word recall across memories, docs, and live read-only sibling stores (.swarmnotes, .libellus, etc.; no sync step needed; default strategy: {default_strat}). Pass room to filter to one room, or strategy=\"bm25\" for keyword search."
+                "Keyword and fuzzy-word recall with conceptual synonym expansion across memories, docs, and live read-only sibling stores (.swarmnotes, .libellus, etc.; no sync step needed; default strategy: {default_strat}). Pass room or project_root to scope, or verbose=true for unclipped JSON."
             ),
             input_schema: recall_input_schema(default_strat, false),
             annotations: ann_read("Recall Memories"),
+        });
+
+        specs.push(ToolSpec {
+            name: "mnema_recall_sync".to_string(),
+            description: "Presence-gated 3-query deduplicated recall sync combining intent text, git-diff file stems plus backtick code identifiers, and domain keywords. Excludes superseded, forgotten, and tombstoned entries, enforces a >= 2 distinct non-ID term floor, scopes to workspace/room, and never auto-creates store files on read probes.".to_string(),
+            input_schema: schema_obj(
+                vec![
+                    ("workspace", prop_str("Workspace or repository directory (alias for project_root; refuses $HOME and filesystem roots unless allow_home_root is true).")),
+                    ("project_root", prop_str("Optional project root directory (refuses $HOME and filesystem roots unless allow_home_root is true).")),
+                    ("allow_home_root", prop_bool("Override refusal of $HOME or filesystem roots (default false).")),
+                    ("text", prop_str("Intent or task description text for Query 1.")),
+                    ("context", prop_str("Optional context/handoff file path whose H1/H2 headings and backtick code identifiers enrich recall.")),
+                    ("keywords", prop_str_array("Optional domain keywords (array or comma-separated string) for Query 3.")),
+                    ("room", prop_str("Optional room filter.")),
+                    ("top_k", prop_int("Maximum deduplicated hits to return (1..=50, default 4).")),
+                    ("verbose", prop_bool("Return full unclipped JSON instead of compact <= 3 KiB payload (default false).")),
+                ],
+                &[],
+            ),
+            annotations: ann_read("Recall Sync"),
         });
 
         specs.push(ToolSpec {
@@ -275,6 +308,9 @@ impl McpHandler for MnemaMcpServer {
                     ("tags", prop_str_array("Optional tag filters.")),
                     ("limit", prop_int("Maximum results (default 10).")),
                     ("fuzzy", prop_bool("Force-enable or disable fuzzy rescue.")),
+                    ("project_root", prop_str("Optional project root directory (refuses $HOME/fs root unless allow_home_root is true).")),
+                    ("allow_home_root", prop_bool("Override refusal of $HOME or filesystem roots (default false).")),
+                    ("verbose", prop_bool("Return full unclipped JSON (default false).")),
                 ],
                 &["query"],
             ),
@@ -286,10 +322,20 @@ impl McpHandler for MnemaMcpServer {
             description: "Read-only incremental SHA-256 sync of sibling Mem-Harness stores (.swarmnotes, .libellus, .wikifier, .trammel, .adsertio, .atlas) into Mnema federated_refs."
                 .to_string(),
             input_schema: schema_obj(
-                vec![(
-                    "roots",
-                    prop_str_array("Optional explicit project root directories to scan read-only."),
-                )],
+                vec![
+                    (
+                        "roots",
+                        prop_str_array("Optional explicit project root directories to scan read-only."),
+                    ),
+                    (
+                        "project_root",
+                        prop_str("Optional single project root directory (refuses $HOME/fs root unless allow_home_root is true)."),
+                    ),
+                    (
+                        "allow_home_root",
+                        prop_bool("Override refusal of $HOME or filesystem roots (default false)."),
+                    ),
+                ],
                 &[],
             ),
             annotations: ann_write("Sync Tandem Stores", false),
@@ -311,6 +357,9 @@ impl McpHandler for MnemaMcpServer {
                         prop_bool("Include topic segments when room is specified (default false)."),
                     ),
                     ("limit", prop_int("Maximum items to return (default 50).")),
+                    ("project_root", prop_str("Optional project root directory (refuses $HOME/fs root unless allow_home_root is true).")),
+                    ("allow_home_root", prop_bool("Override refusal of $HOME or filesystem roots (default false).")),
+                    ("verbose", prop_bool("Return full unclipped JSON (default false).")),
                 ],
                 &[],
             ),
@@ -859,8 +908,15 @@ impl McpHandler for MnemaMcpServer {
 
         specs.push(ToolSpec {
             name: "mnema_stats".to_string(),
-            description: "Return store statistics, counts, backup freshness, and active recall/policy configuration.".to_string(),
-            input_schema: schema_obj(vec![], &[]),
+            description: "Return store statistics, 5-state health, counts, backup freshness, and active recall/policy configuration.".to_string(),
+            input_schema: schema_obj(
+                vec![
+                    ("project_root", prop_str("Optional project root directory (refuses $HOME/fs root unless allow_home_root is true).")),
+                    ("allow_home_root", prop_bool("Override refusal of $HOME or filesystem roots (default false).")),
+                    ("verbose", prop_bool("Return full stats payload (default false).")),
+                ],
+                &[],
+            ),
             annotations: ann_read("Store Statistics"),
         });
 
@@ -961,7 +1017,9 @@ impl McpHandler for MnemaMcpServer {
                         ])
                     })
                     .collect();
-                Ok(JsonValue::object(vec![("rooms", JsonValue::Array(rooms))]).to_json_string())
+                let payload =
+                    JsonValue::object(vec![("rooms", JsonValue::Array(rooms))]).to_json_string();
+                Ok(fence_stored_data(&payload))
             }
             "mnema://guide" => Ok(format!(
                 "# Mnema MCP Guide\n\n\
@@ -982,8 +1040,12 @@ impl McpHandler for MnemaMcpServer {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = crate::types::now_ms();
                 let backup_age = guard.store.backup_age_days(now);
+                let health = compute_store_health(&self.config.home_dir, &guard.store.snapshot);
                 let val = JsonValue::object(vec![
                     ("status", JsonValue::Str("ok".to_string())),
+                    ("ready", JsonValue::Bool(health.is_ready())),
+                    ("health", JsonValue::Str(health.as_str().to_string())),
+                    ("state", JsonValue::Str(health.as_state_str().to_string())),
                     (
                         "access",
                         JsonValue::Str(match self.access {
@@ -1024,6 +1086,7 @@ impl MnemaMcpServer {
         match name {
             "mnema_remember" => self.tool_remember(args),
             "mnema_recall" => self.tool_recall(args, None),
+            "mnema_recall_sync" => self.tool_recall_sync(args),
             "mnema_search" => self.tool_search(args, None),
             "mnema_tandem_sync" => self.tool_tandem_sync(args),
             "mnema_list" => self.tool_list(args),
@@ -1087,10 +1150,19 @@ impl MnemaMcpServer {
     }
 
     fn tool_remember(&self, args: &JsonValue) -> ToolResult {
-        let req = match parse_remember_request_strict(args, true) {
+        let mut req = match parse_remember_request_strict(args, true) {
             Ok(r) => r,
             Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
+        let (project_root, _) = match parse_mcp_project_root(args) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        if let Some(ref root) = project_root {
+            req.metadata
+                .entry("project".to_string())
+                .or_insert_with(|| project_slug(root));
+        }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let McpState {
             store,
@@ -1109,7 +1181,7 @@ impl MnemaMcpServer {
                 if let Some(ref room) = rec.room {
                     fields.push(("room", JsonValue::Str(room.clone())));
                 }
-                ToolResult::ok(JsonValue::object(fields).to_json_string())
+                ToolResult::ok_fenced(JsonValue::object(fields).to_json_string())
             }
             Err(e) => map_memory_err(e),
         }
@@ -1126,6 +1198,14 @@ impl MnemaMcpServer {
                 Ok(parsed) => parsed,
                 Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
             };
+        let (project_root, _) = match parse_mcp_project_root(args) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let verbose = match opt_bool(args, "verbose") {
+            Ok(b) => b.unwrap_or(false),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         if let Some(r) = forced_room {
             query.room = Some(r);
         }
@@ -1143,21 +1223,112 @@ impl MnemaMcpServer {
             &store.snapshot,
             &self.config,
             &query,
-            None,
+            project_root.as_deref(),
             explicit_sources,
         );
         let max_total = query
             .pack_budget
-            .unwrap_or(DEFAULT_MAX_RESPONSE_CHARS)
+            .unwrap_or(DEFAULT_COMPACT_MAX_BYTES)
             .min(DEFAULT_MAX_RESPONSE_CHARS);
-        let body = format_compact_recall_json(
+        let body = format_compact_recall_json_with_verbose(
             eff_strategy.as_str(),
             &outcome.hits,
             outcome.why_empty.as_deref(),
             MAX_HIT_CONTENT_CHARS,
             max_total,
+            verbose,
         );
         ToolResult::ok_fenced(body)
+    }
+
+    fn tool_recall_sync(&self, args: &JsonValue) -> ToolResult {
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_recall_sync",
+            &[
+                "workspace",
+                "project_root",
+                "allow_home_root",
+                "text",
+                "context",
+                "keywords",
+                "room",
+                "top_k",
+                "verbose",
+            ],
+        ) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let allow_home_root = match opt_bool(args, "allow_home_root") {
+            Ok(b) => b.unwrap_or(false),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let ws_raw = match opt_str(args, "workspace") {
+            Ok(Some(s)) if s.trim().is_empty() => {
+                return ToolResult::err(
+                    ErrorClass::InvalidParams,
+                    "invalid parameter 'workspace': must be a non-empty path",
+                );
+            }
+            Ok(v) => v.map(|s| PathBuf::from(s.trim())),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let (pr_resolved, _) = match parse_mcp_project_root(args) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let ws_resolved = match resolve_project_root(ws_raw.as_deref(), allow_home_root) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let workspace = ws_resolved.or(pr_resolved);
+        let text = match opt_str(args, "text") {
+            Ok(v) => v.unwrap_or("").to_string(),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let context_file = match opt_str(args, "context") {
+            Ok(v) => v
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let keywords = match opt_string_list(args, "keywords") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let room = match opt_str(args, "room") {
+            Ok(v) => v
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let top_k = match opt_usize_range(args, "top_k", 1, 50) {
+            Ok(v) => v.unwrap_or(4),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let verbose = match opt_bool(args, "verbose") {
+            Ok(b) => b.unwrap_or(false),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let req = RecallSyncRequest {
+            workspace,
+            allow_home_root,
+            text,
+            context_file,
+            confine_context_to_workspace: true,
+            keywords,
+            room,
+            top_k,
+            verbose,
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let McpState { store, search, .. } = &mut *guard;
+        match run_recall_sync_in_memory(&store.snapshot, search, &self.config, &req) {
+            Ok(res) => ToolResult::ok_fenced(res.to_json_string(verbose)),
+            Err(e) => ToolResult::err(ErrorClass::InvalidParams, e),
+        }
     }
 
     fn tool_search(&self, args: &JsonValue, forced_room: Option<String>) -> ToolResult {
@@ -1167,11 +1338,29 @@ impl MnemaMcpServer {
             "mnema_search"
         };
         let allowed = [
-            "query", "room", "tags", "limit", "fuzzy", "sources", "project", "strict",
+            "query",
+            "room",
+            "tags",
+            "limit",
+            "fuzzy",
+            "sources",
+            "project",
+            "strict",
+            "project_root",
+            "allow_home_root",
+            "verbose",
         ];
         if let Err(e) = reject_unknown_params(args, tool_name, &allowed) {
             return ToolResult::err(ErrorClass::InvalidParams, e);
         }
+        let (project_root, _) = match parse_mcp_project_root(args) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        let verbose = match opt_bool(args, "verbose") {
+            Ok(b) => b.unwrap_or(false),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let q_text = match req_nonempty_str(args, "query") {
             Ok(s) => s,
             Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
@@ -1229,38 +1418,61 @@ impl MnemaMcpServer {
             &store.snapshot,
             &self.config,
             &query,
-            None,
+            project_root.as_deref(),
             explicit_sources,
         );
-        let body = format_compact_recall_json(
+        let body = format_compact_recall_json_with_verbose(
             "bm25",
             &outcome.hits,
             outcome.why_empty.as_deref(),
             MAX_HIT_CONTENT_CHARS,
-            DEFAULT_MAX_RESPONSE_CHARS,
+            DEFAULT_COMPACT_MAX_BYTES,
+            verbose,
         );
         ToolResult::ok_fenced(body)
     }
 
     fn tool_tandem_sync(&self, args: &JsonValue) -> ToolResult {
-        if let Err(e) = reject_unknown_params(args, "mnema_tandem_sync", &["roots"]) {
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_tandem_sync",
+            &["roots", "project_root", "allow_home_root"],
+        ) {
             return ToolResult::err(ErrorClass::InvalidParams, e);
         }
+        let (project_root, allow_home_root) = match parse_mcp_project_root(args) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let roots_list = match opt_string_list(args, "roots") {
             Ok(r) => r,
             Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
-        let roots: Vec<PathBuf> = if roots_list.is_empty() {
-            default_scan_roots()
+        let mut validated_roots: Vec<PathBuf> = Vec::with_capacity(roots_list.len());
+        for raw in roots_list {
+            let p = PathBuf::from(&raw);
+            match resolve_project_root(Some(&p), allow_home_root) {
+                Ok(Some(clean)) => validated_roots.push(clean),
+                Ok(None) => {}
+                Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+            }
+        }
+        if let Some(root) = project_root {
+            if !validated_roots.contains(&root) {
+                validated_roots.push(root);
+            }
+        }
+        let roots: Vec<PathBuf> = if !validated_roots.is_empty() {
+            validated_roots
         } else {
-            roots_list.into_iter().map(PathBuf::from).collect()
+            default_scan_roots()
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let McpState { store, search, .. } = &mut *guard;
         match sync_tandem(store, self.embedder.as_ref(), &roots) {
             Ok(report) => {
                 search.reindex(&store.snapshot);
-                ToolResult::ok(report.to_json().to_json_string())
+                ToolResult::ok_fenced(report.to_json().to_json_string())
             }
             Err(e) => ToolResult::err(ErrorClass::Internal, e),
         }
@@ -1276,10 +1488,20 @@ impl MnemaMcpServer {
                 "include_deprecated",
                 "include_segments",
                 "limit",
+                "project_root",
+                "allow_home_root",
+                "verbose",
             ],
         ) {
             return ToolResult::err(ErrorClass::InvalidParams, e);
         }
+        if let Err(e) = parse_mcp_project_root(args) {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let verbose = match opt_bool(args, "verbose") {
+            Ok(b) => b.unwrap_or(false),
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
         let room = match opt_str(args, "room") {
             Ok(r) => r,
             Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
@@ -1305,8 +1527,11 @@ impl MnemaMcpServer {
         let arr: Vec<JsonValue> = mems
             .iter()
             .map(|m| {
-                let (content, clipped) =
-                    crate::mcp_validate::cap_chars(&m.content, MAX_HIT_CONTENT_CHARS);
+                let (content, clipped) = if verbose {
+                    (m.content.clone(), false)
+                } else {
+                    crate::mcp_validate::cap_chars(&m.content, MAX_HIT_CONTENT_CHARS)
+                };
                 let mut fields = vec![
                     ("id", JsonValue::Str(m.id.clone())),
                     ("content", JsonValue::Str(content)),
@@ -1331,17 +1556,14 @@ impl MnemaMcpServer {
                 JsonValue::object(fields)
             })
             .collect();
-        let mut fields = vec![
-            ("count", JsonValue::Int(arr.len() as i64)),
-            ("memories", JsonValue::Array(arr)),
-        ];
+        let mut base = vec![("count", JsonValue::Int(arr.len() as i64))];
         if include_segments {
             if let Some(r) = room {
                 let segs: Vec<JsonValue> = room_segments(&guard.store.snapshot, r, None)
                     .into_iter()
                     .map(|s| s.to_json())
                     .collect();
-                fields.push(("segments", JsonValue::Array(segs)));
+                base.push(("segments", JsonValue::Array(segs)));
             }
         }
         if mems.is_empty() {
@@ -1354,9 +1576,40 @@ impl MnemaMcpServer {
                     room, tag
                 )
             };
-            fields.push(("why_empty", JsonValue::Str(why)));
+            base.push(("why_empty", JsonValue::Str(why)));
         }
-        ToolResult::ok_fenced(JsonValue::object(fields).to_json_string())
+        let total_memories = arr.len();
+        let cfg = if verbose {
+            CompactConfig::verbose()
+        } else {
+            CompactConfig::compact(DEFAULT_COMPACT_MAX_BYTES)
+        };
+        let mut shaped = shape_json_items(base, "memories", arr, &cfg);
+        let body = if shaped.truncated {
+            if let Some(kept) = shaped
+                .value
+                .get("memories")
+                .and_then(JsonValue::as_array)
+                .map(<[_]>::len)
+            {
+                shaped.value.set_key("count", JsonValue::Int(kept as i64));
+                let consistent = shaped.value.to_json_string();
+                let mut enriched = shaped.value.clone();
+                enriched.set_key("truncated", JsonValue::Bool(true));
+                enriched.set_key("total_memories", JsonValue::Int(total_memories as i64));
+                let enriched_ser = enriched.to_json_string();
+                if enriched_ser.len() <= DEFAULT_COMPACT_MAX_BYTES {
+                    enriched_ser
+                } else {
+                    consistent
+                }
+            } else {
+                shaped.serialized
+            }
+        } else {
+            shaped.serialized
+        };
+        ToolResult::ok_fenced(body)
     }
 
     fn tool_get(&self, args: &JsonValue) -> ToolResult {
@@ -1516,7 +1769,7 @@ impl MnemaMcpServer {
                 } else {
                     fields.push(("updated", JsonValue::Bool(true)));
                 }
-                ToolResult::ok(JsonValue::object(fields).to_json_string())
+                ToolResult::ok_fenced(JsonValue::object(fields).to_json_string())
             }
             Err(e) => map_memory_err(e),
         }
@@ -1579,7 +1832,14 @@ impl MnemaMcpServer {
                 "missing parameter 'id' or 'ids' (expected a memory ID string or array of IDs)",
             );
         };
-        match forget_memory(store, id, tombstone, reason, actor) {
+        match forget_memory_with_privacy(
+            store,
+            id,
+            tombstone,
+            reason,
+            actor,
+            self.config.privacy_mode,
+        ) {
             Ok(rec) => {
                 search.reindex(&store.snapshot);
                 ToolResult::ok(
@@ -1650,8 +1910,14 @@ impl MnemaMcpServer {
                 let Some(val) = value.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'value'");
                 };
-                match tombstone_add(&mut guard.store, val, reason, actor) {
-                    Ok(t) => ToolResult::ok(
+                match tombstone_add_with_privacy(
+                    &mut guard.store,
+                    val,
+                    reason,
+                    actor,
+                    self.config.privacy_mode,
+                ) {
+                    Ok(t) => ToolResult::ok_fenced(
                         JsonValue::object(vec![
                             ("hash", JsonValue::Str(t.hash)),
                             ("canonical_preview", JsonValue::Str(t.canonical_preview)),
@@ -1667,7 +1933,7 @@ impl MnemaMcpServer {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'value' or 'hash'");
                 };
                 match tombstone_remove(&mut guard.store, val) {
-                    Ok(t) => ToolResult::ok(
+                    Ok(t) => ToolResult::ok_fenced(
                         JsonValue::object(vec![
                             ("removed_hash", JsonValue::Str(t.hash)),
                             ("canonical_preview", JsonValue::Str(t.canonical_preview)),
@@ -1704,7 +1970,8 @@ impl MnemaMcpServer {
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let McpState { store, search, .. } = &mut *guard;
-        match supersede_memory(store, new_id, old_id, reason) {
+        match supersede_memory_with_privacy(store, new_id, old_id, reason, self.config.privacy_mode)
+        {
             Ok(edge) => {
                 search.reindex(&store.snapshot);
                 ToolResult::ok(
@@ -1755,7 +2022,7 @@ impl MnemaMcpServer {
             return match undo_contradiction(&mut guard.store, edge_id) {
                 Ok(()) => {
                     guard.search.invalidate_cache();
-                    ToolResult::ok(
+                    ToolResult::ok_fenced(
                         JsonValue::object(vec![
                             ("undone_edge_id", JsonValue::Str(edge_id.to_string())),
                             ("ok", JsonValue::Bool(true)),
@@ -1892,9 +2159,21 @@ impl MnemaMcpServer {
             Ok(v) => v,
             Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
+        let name = match redact_field(name, self.config.privacy_mode, "room name") {
+            Ok(v) => v,
+            Err(e) => return map_memory_err(e),
+        };
+        let desc = match redact_field(desc, self.config.privacy_mode, "room description") {
+            Ok(v) => v,
+            Err(e) => return map_memory_err(e),
+        };
+        let aliases = match redact_tags(&aliases, self.config.privacy_mode) {
+            Ok(v) => v,
+            Err(e) => return map_memory_err(e),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match create_room(&mut guard.store, name, desc, aliases) {
-            Ok(r) => ToolResult::ok(
+        match create_room(&mut guard.store, &name, &desc, aliases) {
+            Ok(r) => ToolResult::ok_fenced(
                 JsonValue::object(vec![
                     ("id", JsonValue::Str(r.id)),
                     ("name", JsonValue::Str(r.name)),
@@ -1956,17 +2235,21 @@ impl MnemaMcpServer {
                 let Some(n) = new_name.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'new_name'");
                 };
-                RoomAction::Rename {
-                    new_name: n.to_string(),
-                }
+                let n = match redact_field(n, self.config.privacy_mode, "room new_name") {
+                    Ok(v) => v,
+                    Err(e) => return map_memory_err(e),
+                };
+                RoomAction::Rename { new_name: n }
             }
             "add_alias" => {
                 let Some(a) = alias.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'alias'");
                 };
-                RoomAction::AddAlias {
-                    alias: a.to_string(),
-                }
+                let a = match redact_field(a, self.config.privacy_mode, "room alias") {
+                    Ok(v) => v,
+                    Err(e) => return map_memory_err(e),
+                };
+                RoomAction::AddAlias { alias: a }
             }
             "remove_alias" => {
                 let Some(a) = alias.filter(|s| !s.trim().is_empty()) else {
@@ -1976,9 +2259,17 @@ impl MnemaMcpServer {
                     alias: a.to_string(),
                 }
             }
-            "describe" => RoomAction::Describe {
-                description: description.unwrap_or("").to_string(),
-            },
+            "describe" => {
+                let desc = match redact_field(
+                    description.unwrap_or(""),
+                    self.config.privacy_mode,
+                    "room description",
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return map_memory_err(e),
+                };
+                RoomAction::Describe { description: desc }
+            }
             "delete" => RoomAction::Delete {
                 reassign_to: reassign_to.map(ToString::to_string),
             },
@@ -1993,7 +2284,7 @@ impl MnemaMcpServer {
         match manage_room(&mut guard.store, room, action) {
             Ok(val) => {
                 guard.search.invalidate_cache();
-                ToolResult::ok(val.to_json_string())
+                ToolResult::ok_fenced(val.to_json_string())
             }
             Err(e) => map_memory_err(e),
         }
@@ -2011,11 +2302,15 @@ impl MnemaMcpServer {
             Ok(v) => v,
             Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
+        let room = match redact_field(room, self.config.privacy_mode, "room") {
+            Ok(v) => v,
+            Err(e) => return map_memory_err(e),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match link_memory_to_room(&mut guard.store, memory_id, room) {
+        match link_memory_to_room(&mut guard.store, memory_id, &room) {
             Ok(rec) => {
                 guard.search.invalidate_cache();
-                ToolResult::ok(rec.to_json().to_json_string())
+                ToolResult::ok_fenced(rec.to_json().to_json_string())
             }
             Err(e) => map_memory_err(e),
         }
@@ -2107,7 +2402,7 @@ impl MnemaMcpServer {
             Ok(recs) => {
                 search.reindex(&store.snapshot);
                 let arr: Vec<JsonValue> = recs.iter().map(|r| r.to_json()).collect();
-                ToolResult::ok(
+                ToolResult::ok_fenced(
                     JsonValue::object(vec![
                         ("consolidated_count", JsonValue::Int(arr.len() as i64)),
                         ("records", JsonValue::Array(arr)),
@@ -2206,7 +2501,7 @@ impl MnemaMcpServer {
         match doc_upsert(store, &self.config, self.embedder.as_ref(), req) {
             Ok(doc) => {
                 search.reindex(&store.snapshot);
-                ToolResult::ok(
+                ToolResult::ok_fenced(
                     JsonValue::object(vec![
                         ("id", JsonValue::Str(doc.id)),
                         ("slug", JsonValue::Str(doc.slug)),
@@ -2389,7 +2684,7 @@ impl MnemaMcpServer {
         match doc_delete(store, id_or_slug) {
             Ok(doc) => {
                 search.reindex(&store.snapshot);
-                ToolResult::ok(doc_to_json(&doc).to_json_string())
+                ToolResult::ok_fenced(doc_to_json(&doc).to_json_string())
             }
             Err(e) => map_memory_err(e),
         }
@@ -2587,7 +2882,7 @@ impl MnemaMcpServer {
                     content,
                     author,
                 ) {
-                    Ok((skill, ver)) => ToolResult::ok(
+                    Ok((skill, ver)) => ToolResult::ok_fenced(
                         JsonValue::object(vec![
                             ("skill", skill_to_json(&skill)),
                             ("proposed_version", JsonValue::Int(i64::from(ver.version))),
@@ -2621,7 +2916,7 @@ impl MnemaMcpServer {
                     author,
                     true,
                 ) {
-                    Ok(skill) => ToolResult::ok(skill_to_json(&skill).to_json_string()),
+                    Ok(skill) => ToolResult::ok_fenced(skill_to_json(&skill).to_json_string()),
                     Err(e) => map_memory_err(e),
                 }
             }
@@ -2641,7 +2936,7 @@ impl MnemaMcpServer {
                     author,
                     true,
                 ) {
-                    Ok(skill) => ToolResult::ok(skill_to_json(&skill).to_json_string()),
+                    Ok(skill) => ToolResult::ok_fenced(skill_to_json(&skill).to_json_string()),
                     Err(e) => map_memory_err(e),
                 }
             }
@@ -2704,7 +2999,14 @@ impl MnemaMcpServer {
             Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match link_memories(&mut guard.store, source, target, edge_type, context) {
+        match link_memories_with_privacy(
+            &mut guard.store,
+            source,
+            target,
+            edge_type,
+            context,
+            self.config.privacy_mode,
+        ) {
             Ok(edge) => {
                 guard.search.invalidate_cache();
                 ToolResult::ok(
@@ -2800,8 +3102,14 @@ impl MnemaMcpServer {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(doc_id) = doc_id {
             let rel = relation.unwrap_or("references_doc");
-            return match link_doc(&mut guard.store, memory_id, doc_id, rel) {
-                Ok(e) => ToolResult::ok(
+            return match link_doc_with_privacy(
+                &mut guard.store,
+                memory_id,
+                doc_id,
+                rel,
+                self.config.privacy_mode,
+            ) {
+                Ok(e) => ToolResult::ok_fenced(
                     JsonValue::object(vec![
                         ("kind", JsonValue::Str("doc".to_string())),
                         ("memory_id", JsonValue::Str(e.memory_id)),
@@ -2815,8 +3123,14 @@ impl MnemaMcpServer {
         }
         if let Some(atlas_ref) = atlas_ref {
             let rel = relation.unwrap_or("references_graph");
-            return match link_atlas(&mut guard.store, memory_id, atlas_ref, rel) {
-                Ok(e) => ToolResult::ok(
+            return match link_atlas_with_privacy(
+                &mut guard.store,
+                memory_id,
+                atlas_ref,
+                rel,
+                self.config.privacy_mode,
+            ) {
+                Ok(e) => ToolResult::ok_fenced(
                     JsonValue::object(vec![
                         ("kind", JsonValue::Str("graph".to_string())),
                         ("memory_id", JsonValue::Str(e.memory_id)),
@@ -2886,7 +3200,7 @@ impl MnemaMcpServer {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'content'");
                 };
                 match enqueue_observation(store, &self.config, session_id, role, content, None) {
-                    Ok((obs, inserted_new)) => ToolResult::ok(
+                    Ok((obs, inserted_new)) => ToolResult::ok_fenced(
                         JsonValue::object(vec![
                             ("id", JsonValue::Str(obs.id)),
                             ("session_id", JsonValue::Str(obs.session_id)),
@@ -2908,7 +3222,7 @@ impl MnemaMcpServer {
                 ) {
                     Ok(report) => {
                         search.reindex(&store.snapshot);
-                        ToolResult::ok(report.to_json().to_json_string())
+                        ToolResult::ok_fenced(report.to_json().to_json_string())
                     }
                     Err(e) => map_memory_err(e),
                 }
@@ -2917,10 +3231,11 @@ impl MnemaMcpServer {
                 let Some(batch_id) = batch_id_opt.filter(|s| !s.trim().is_empty()) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'batch_id'");
                 };
-                match withdraw_batch(store, batch_id, actor) {
+                match withdraw_batch_with_privacy(store, batch_id, actor, self.config.privacy_mode)
+                {
                     Ok(count) => {
                         search.reindex(&store.snapshot);
-                        ToolResult::ok(
+                        ToolResult::ok_fenced(
                             JsonValue::object(vec![
                                 ("batch_id", JsonValue::Str(batch_id.to_string())),
                                 ("withdrawn", JsonValue::Int(count as i64)),
@@ -2979,7 +3294,7 @@ impl MnemaMcpServer {
                 if !dry_run {
                     search.reindex(&store.snapshot);
                 }
-                ToolResult::ok(
+                ToolResult::ok_fenced(
                     JsonValue::object(vec![
                         ("run_id", JsonValue::Str(run.run_id)),
                         ("dry_run", JsonValue::Bool(run.dry_run)),
@@ -3019,21 +3334,39 @@ impl MnemaMcpServer {
     }
 
     fn tool_stats(&self, args: &JsonValue) -> ToolResult {
-        if let Err(e) = reject_unknown_params(args, "mnema_stats", &[]) {
+        if let Err(e) = reject_unknown_params(
+            args,
+            "mnema_stats",
+            &["project_root", "allow_home_root", "verbose"],
+        ) {
             return ToolResult::err(ErrorClass::InvalidParams, e);
         }
-        ToolResult::ok(self.build_stats_json().to_json_string())
+        let (project_root, _) = match parse_mcp_project_root(args) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+        if let Err(e) = opt_bool(args, "verbose") {
+            return ToolResult::err(ErrorClass::InvalidParams, e);
+        }
+        let mut val = self.build_stats_json();
+        if let Some(root) = project_root {
+            val.set_key("project_root", JsonValue::Str(root.display().to_string()));
+        }
+        ToolResult::ok(val.to_json_string())
     }
 
     fn build_stats_json(&self) -> JsonValue {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = &guard.store.snapshot;
         let live = snap.memories.values().filter(|m| !m.deprecated).count();
+        let health = compute_store_health(&self.config.home_dir, snap);
         JsonValue::object(vec![
             (
                 "schema_version",
                 JsonValue::Int(i64::from(snap.schema_version)),
             ),
+            ("ready", JsonValue::Bool(health.is_ready())),
+            ("health", JsonValue::Str(health.as_str().to_string())),
             ("store_id", JsonValue::Str(snap.store_id.clone())),
             (
                 "store_identity_hash",
@@ -3139,8 +3472,16 @@ pub fn run_mcp_binary(args: &[String]) -> i32 {
         }
     };
 
-    let resolved_home = resolve_default_home(home_dir.as_deref());
-    let cfg = match MnemaConfig::load_home_with_project(&resolved_home, project_config.as_deref()) {
+    // Never auto-create MNEMA_HOME or mnema.toml on startup; writes lazily initialize on first mutation.
+    let resolved_home = match resolve_default_home(home_dir.as_deref()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: invalid mnema home: {e}");
+            return 2;
+        }
+    };
+    let cfg_res = MnemaConfig::load_home_readonly(&resolved_home, project_config.as_deref());
+    let cfg = match cfg_res {
         Ok((c, _stripped)) => c,
         Err(e) => {
             eprintln!("error: failed to load mnema config: {e}");
@@ -3323,12 +3664,32 @@ fn recall_input_schema(default_strat: &str, require_room: bool) -> JsonValue {
         ("explain", prop_bool("Include side-effect-free score explanation.")),
         ("enrich", prop_bool("Attach related edge/room context enrichment.")),
         ("session_id", prop_str("Session ID for recall-before-write policy tracking.")),
+        ("project_root", prop_str("Optional project root directory (refuses $HOME and filesystem roots unless allow_home_root is true).")),
+        ("allow_home_root", prop_bool("Override refusal of $HOME or filesystem roots (default false).")),
+        ("verbose", prop_bool("Return full unclipped JSON instead of compact <= 3 KiB payload (default false).")),
     ];
 
     if require_room {
         schema_obj(props, &["room", "query"])
     } else {
         schema_obj(props, &["query"])
+    }
+}
+
+pub(crate) fn compute_store_health(
+    home_dir: &std::path::Path,
+    snap: &crate::types::StoreSnapshot,
+) -> HealthState {
+    if !mnema_store_exists_on_disk(home_dir) {
+        return HealthState::Unindexed;
+    }
+    let live_mems = snap.memories.values().filter(|m| !m.deprecated).count();
+    let has_records =
+        live_mems > 0 || !snap.documents.is_empty() || !snap.federated_refs.is_empty();
+    if has_records {
+        HealthState::Ready
+    } else {
+        HealthState::ReadyEmpty
     }
 }
 

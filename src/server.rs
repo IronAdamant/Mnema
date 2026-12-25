@@ -18,8 +18,11 @@ use std::time::{Duration, Instant};
 use crate::config::MnemaConfig;
 use crate::dream::run_dream_with_min_age;
 use crate::embedder::{build_embedder, Embedder};
-use crate::graph::{link_atlas, link_doc, link_memories, related_walk};
+use crate::graph::{
+    link_atlas_with_privacy, link_doc_with_privacy, link_memories_with_privacy, related_walk,
+};
 use crate::memory::{list_memories, remember, MemoryError, SessionState};
+use crate::project_root::{parse_mcp_project_root, resolve_project_root, validate_home_path};
 use crate::search::SearchEngine;
 use crate::serve_auth::{
     check_csrf_and_host, check_json_content_type, ensure_serve_auth, is_loopback_bind,
@@ -645,7 +648,13 @@ impl DaemonState {
 
         if let Some(doc_id) = doc_id {
             let rel = relation.unwrap_or("references_doc");
-            return match link_doc(&mut eng.store, source, doc_id, rel) {
+            return match link_doc_with_privacy(
+                &mut eng.store,
+                source,
+                doc_id,
+                rel,
+                self.config.privacy_mode,
+            ) {
                 Ok(e) => HttpResponse::json(
                     200,
                     &JsonValue::object(vec![
@@ -662,7 +671,13 @@ impl DaemonState {
 
         if let Some(atlas_ref) = atlas_ref {
             let rel = relation.unwrap_or("references_graph");
-            return match link_atlas(&mut eng.store, source, atlas_ref, rel) {
+            return match link_atlas_with_privacy(
+                &mut eng.store,
+                source,
+                atlas_ref,
+                rel,
+                self.config.privacy_mode,
+            ) {
                 Ok(e) => HttpResponse::json(
                     200,
                     &JsonValue::object(vec![
@@ -689,7 +704,14 @@ impl DaemonState {
             );
         };
 
-        match link_memories(&mut eng.store, source, target, edge_type, context) {
+        match link_memories_with_privacy(
+            &mut eng.store,
+            source,
+            target,
+            edge_type,
+            context,
+            self.config.privacy_mode,
+        ) {
             Ok(edge) => {
                 eng.search.invalidate_cache();
                 HttpResponse::json(
@@ -800,19 +822,43 @@ impl DaemonState {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            if let Err(e) =
-                crate::mcp_validate::reject_unknown_params(&body, "POST /tandem/sync", &["roots"])
-            {
+            if let Err(e) = crate::mcp_validate::reject_unknown_params(
+                &body,
+                "POST /tandem/sync",
+                &["roots", "project_root", "allow_home_root"],
+            ) {
                 return HttpResponse::error_json(400, "invalid_params", &e);
             }
+            let (project_root, allow_home_root) = match parse_mcp_project_root(&body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+            };
             let list = match crate::mcp_validate::opt_string_list(&body, "roots") {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
             };
-            if list.is_empty() {
+            let mut validated_roots: Vec<PathBuf> = Vec::with_capacity(list.len() + 1);
+            for raw in list {
+                let p = PathBuf::from(&raw);
+                match resolve_project_root(Some(&p), allow_home_root) {
+                    Ok(Some(clean)) => {
+                        if !validated_roots.contains(&clean) {
+                            validated_roots.push(clean);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => return HttpResponse::error_json(400, "invalid_params", &e),
+                }
+            }
+            if let Some(root) = project_root {
+                if !validated_roots.contains(&root) {
+                    validated_roots.push(root);
+                }
+            }
+            if validated_roots.is_empty() {
                 default_scan_roots()
             } else {
-                list.into_iter().map(PathBuf::from).collect()
+                validated_roots
             }
         };
 
@@ -1028,8 +1074,12 @@ pub fn run_serve_binary(args: &[String]) -> i32 {
                 eprintln!("error: --bind requires an address (e.g. 127.0.0.1:4190)");
                 return 2;
             }
+            "-V" | "--version" => {
+                println!("mnema-serve {}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
             "-h" | "--help" => {
-                println!("Usage: mnema-serve [--home <dir>] [--bind <addr>]");
+                println!("Usage: mnema-serve [--home <dir>] [--bind <addr>] [--version]");
                 return 0;
             }
             other => {
@@ -1039,7 +1089,13 @@ pub fn run_serve_binary(args: &[String]) -> i32 {
         }
     }
 
-    let resolved_home = resolve_default_home(home_dir.as_deref());
+    let resolved_home = match resolve_default_home(home_dir.as_deref()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: invalid mnema home: {e}");
+            return 2;
+        }
+    };
     let mut cfg = match MnemaConfig::load_or_init_home(&resolved_home) {
         Ok(c) => c,
         Err(e) => {
@@ -1107,20 +1163,24 @@ pub fn expand_tilde_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub(crate) fn resolve_default_home(override_home: Option<&Path>) -> PathBuf {
-    if let Some(p) = override_home {
-        return expand_tilde_path(p);
-    }
-    if let Ok(env_home) = std::env::var("MNEMA_HOME") {
+pub(crate) fn resolve_default_home(override_home: Option<&Path>) -> Result<PathBuf, String> {
+    let raw = if let Some(p) = override_home {
+        expand_tilde_path(p)
+    } else if let Ok(env_home) = std::env::var("MNEMA_HOME") {
         let trimmed = env_home.trim();
         if !trimmed.is_empty() {
-            return expand_tilde_path(Path::new(trimmed));
+            expand_tilde_path(Path::new(trimmed))
+        } else if let Some(home) = user_home_dir() {
+            home.join(".mnema")
+        } else {
+            PathBuf::from(".mnema")
         }
-    }
-    if let Some(home) = user_home_dir() {
-        return home.join(".mnema");
-    }
-    PathBuf::from(".mnema")
+    } else if let Some(home) = user_home_dir() {
+        home.join(".mnema")
+    } else {
+        PathBuf::from(".mnema")
+    };
+    validate_home_path(&raw)
 }
 
 /// HTTP response tuple `(status, headers, body)` returned by [`http_request`].

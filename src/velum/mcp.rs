@@ -13,6 +13,10 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
 /// Hard per-line byte ceiling for JSON-RPC 2.0 messages (4 MiB).
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum prefix bytes retained when draining an oversized JSON-RPC 2.0 line
+/// so a primitive top-level `"id"` can still be echoed in the `-32600` error (8 KiB).
+pub const OVERSIZED_ID_PREFIX_BYTES: usize = 8 * 1024;
+
 /// Access policy for an MCP session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -157,6 +161,183 @@ pub trait McpHandler {
     fn get_prompt(&self, _name: &str, _args: &JsonValue) -> Result<String, (ErrorClass, String)> {
         Err((ErrorClass::NotFound, "not found".to_string()))
     }
+}
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn scan_json_string(bytes: &[u8], pos: &mut usize) -> bool {
+    if bytes.get(*pos) != Some(&b'"') {
+        return false;
+    }
+    *pos += 1;
+    while *pos < bytes.len() {
+        match bytes[*pos] {
+            b'\\' => {
+                *pos += 2;
+                if *pos > bytes.len() {
+                    *pos = bytes.len();
+                    return false;
+                }
+            }
+            b'"' => {
+                *pos += 1;
+                return true;
+            }
+            _ => *pos += 1,
+        }
+    }
+    false
+}
+
+fn skip_json_value(bytes: &[u8], pos: &mut usize) -> bool {
+    match bytes.get(*pos) {
+        None => false,
+        Some(b'"') => scan_json_string(bytes, pos),
+        Some(b'{' | b'[') => {
+            let mut depth = 1usize;
+            *pos += 1;
+            while *pos < bytes.len() && depth > 0 {
+                match bytes[*pos] {
+                    b'"' => {
+                        if !scan_json_string(bytes, pos) {
+                            return false;
+                        }
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        *pos += 1;
+                    }
+                    _ => *pos += 1,
+                }
+            }
+            depth == 0
+        }
+        Some(_) => {
+            while *pos < bytes.len()
+                && !matches!(
+                    bytes[*pos],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']'
+                )
+            {
+                *pos += 1;
+            }
+            *pos < bytes.len()
+        }
+    }
+}
+
+/// Extracts a primitive top-level `"id"` (string or finite JSON number; never object,
+/// array, boolean, or truncated literal) from the retained prefix of an oversized
+/// JSON-RPC 2.0 request line.
+///
+/// Uses an iterative O(n) single-pass scanner over at most [`OVERSIZED_ID_PREFIX_BYTES`]
+/// bytes so deeply nested or truncated frames can never stack-overflow or misattribute
+/// nested `"id"` fields.
+pub fn extract_oversized_id(prefix: &[u8]) -> Option<JsonValue> {
+    let bounded = &prefix[..prefix.len().min(OVERSIZED_ID_PREFIX_BYTES)];
+    let text = match std::str::from_utf8(bounded) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&bounded[..e.valid_up_to()]).ok()?,
+    };
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+
+    let mut found: Option<JsonValue> = None;
+    loop {
+        skip_json_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            None | Some(b'}') => break,
+            Some(b'"') => {}
+            Some(_) => break,
+        }
+        let key_start = pos;
+        if !scan_json_string(bytes, &mut pos) {
+            break;
+        }
+        let Ok(JsonValue::Str(key)) = JsonValue::parse(&text[key_start..pos]) else {
+            break;
+        };
+        skip_json_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            break;
+        }
+        pos += 1;
+        skip_json_ws(bytes, &mut pos);
+        if pos >= bytes.len() {
+            break;
+        }
+
+        if key == "id" {
+            match bytes[pos] {
+                b'"' => {
+                    let v_start = pos;
+                    if !scan_json_string(bytes, &mut pos) {
+                        found = None;
+                        break;
+                    }
+                    match JsonValue::parse(&text[v_start..pos]) {
+                        Ok(v @ JsonValue::Str(_)) => found = Some(v),
+                        _ => {
+                            found = None;
+                            break;
+                        }
+                    }
+                }
+                b'-' | b'0'..=b'9' => {
+                    let v_start = pos;
+                    while pos < bytes.len()
+                        && matches!(bytes[pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                    {
+                        pos += 1;
+                    }
+                    // Require a valid JSON delimiter after the number so a literal
+                    // truncated at the 8 KiB boundary is never misparsed.
+                    if !matches!(
+                        bytes.get(pos),
+                        Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}')
+                    ) {
+                        found = None;
+                        break;
+                    }
+                    match JsonValue::parse(&text[v_start..pos]) {
+                        Ok(v @ (JsonValue::Int(_) | JsonValue::Float(_))) => found = Some(v),
+                        _ => {
+                            found = None;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    found = None;
+                    if !skip_json_value(bytes, &mut pos) {
+                        break;
+                    }
+                }
+            }
+        } else if !skip_json_value(bytes, &mut pos) {
+            break;
+        }
+
+        skip_json_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(b',') => pos += 1,
+            _ => break,
+        }
+    }
+    found
 }
 
 #[cfg(test)]

@@ -1,67 +1,98 @@
 //! Pass 2 URL credential, webhook, and Discord bot token matchers.
 
 use super::privacy::{tick, Span};
-use super::privacy_placeholders::is_exact_redacted_sentinel;
+use super::privacy_placeholders::{is_env_var_name, is_exact_redacted_sentinel};
 use super::privacy_tokens_helpers::{
     follows_word_byte, is_left_boundary_no_dot, is_repeated_char, is_token_alnum, is_token_b64url,
     scan_while,
 };
 
+fn match_any_prefix(s: &[u8], prefixes: &[&[u8]]) -> usize {
+    for &p in prefixes {
+        if s.len() >= p.len() && s[..p.len()].eq_ignore_ascii_case(p) {
+            return p.len();
+        }
+    }
+    0
+}
+
 // Rule 15: URL/DB embedded credentials (scheme://user:pass@host)
 fn match_url_scheme_len(s: &[u8]) -> usize {
-    if s.len() < 7 {
+    if s.len() < 5 {
         return 0;
     }
-    match s[0].to_ascii_lowercase() {
-        b'h' => {
-            if s.len() >= 8 && s[..8].eq_ignore_ascii_case(b"https://") {
-                8
-            } else if s[..7].eq_ignore_ascii_case(b"http://") {
-                7
-            } else {
-                0
-            }
-        }
-        b'p' => {
-            if s.len() >= 13 && s[..13].eq_ignore_ascii_case(b"postgresql://") {
-                13
-            } else if s.len() >= 11 && s[..11].eq_ignore_ascii_case(b"postgres://") {
-                11
-            } else {
-                0
-            }
-        }
-        b'm' => {
-            if s.len() >= 14 && s[..14].eq_ignore_ascii_case(b"mongodb+srv://") {
-                14
-            } else if s.len() >= 10 && s[..10].eq_ignore_ascii_case(b"mongodb://") {
-                10
-            } else if s.len() >= 8 && s[..8].eq_ignore_ascii_case(b"mysql://") {
-                8
-            } else {
-                0
-            }
-        }
-        b'r' => {
-            if s.len() >= 9 && s[..9].eq_ignore_ascii_case(b"rediss://") {
-                9
-            } else if s.len() >= 8 && s[..8].eq_ignore_ascii_case(b"redis://") {
-                8
-            } else {
-                0
-            }
-        }
-        b'a' => {
-            if s.len() >= 8 && s[..8].eq_ignore_ascii_case(b"amqps://") {
-                8
-            } else if s[..7].eq_ignore_ascii_case(b"amqp://") {
-                7
-            } else {
-                0
-            }
-        }
-        _ => 0,
+    let list: &[&[u8]] = match s[0].to_ascii_lowercase() {
+        b'h' => &[b"https://", b"http://"],
+        b'p' => &[b"postgresql://", b"postgres://"],
+        b'm' => &[b"mongodb+srv://", b"mongodb://", b"mysql://"],
+        b'r' => &[b"rediss://", b"redis://"],
+        b'a' => &[b"amqps://", b"amqp://"],
+        b'f' => &[b"ftps://", b"ftp://"],
+        b's' => &[b"smtps://", b"sftp://", b"smtp://"],
+        b'w' => &[b"wss://", b"ws://"],
+        b'l' => &[b"ldaps://", b"ldap://"],
+        _ => return 0,
+    };
+    match_any_prefix(s, list)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
+}
+
+fn parse_escaped_code_unit(bytes: &[u8], k: usize, limit: usize) -> Option<(u16, usize)> {
+    if k + 4 <= limit && bytes[k] == b'\\' && matches!(bytes[k + 1], b'x' | b'X') {
+        let val =
+            (u16::from(hex_nibble(bytes[k + 2])?) << 4) | u16::from(hex_nibble(bytes[k + 3])?);
+        return Some((val, 4));
+    }
+    if k + 6 <= limit && bytes[k] == b'\\' && bytes[k + 1] == b'u' {
+        let mut val = 0u16;
+        for &b in &bytes[k + 2..k + 6] {
+            val = (val << 4) | u16::from(hex_nibble(b)?);
+        }
+        return Some((val, 6));
+    }
+    None
+}
+
+fn find_userinfo_colon(userinfo: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    while i < userinfo.len() {
+        if userinfo[i] == b':' {
+            return Some((i, i + 1));
+        }
+        if userinfo[i] == b'\\' {
+            if let Some((0x003a, esc_len)) = parse_escaped_code_unit(userinfo, i, userinfo.len()) {
+                return Some((i, i + esc_len));
+            }
+            if i + 1 < userinfo.len() && userinfo[i + 1] == b':' {
+                return Some((i, i + 2));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn record_at(
+    bytes: &[u8],
+    at_start: usize,
+    host_start: usize,
+    last_at: &mut Option<(usize, usize)>,
+    best_at: &mut Option<(usize, usize)>,
+) {
+    if let Some((prev_at, prev_host)) = *last_at {
+        if let Some(host_end) = valid_host_end(bytes, prev_host, at_start) {
+            *best_at = Some((prev_at, host_end));
+        }
+    }
+    *last_at = Some((at_start, host_start));
 }
 
 pub(super) fn match_url_credentials(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)> {
@@ -75,78 +106,100 @@ pub(super) fn match_url_credentials(bytes: &[u8], i: usize, limit: usize) -> Opt
 
     let auth_start = i + scheme_len;
     let mut k = auth_start;
-    let mut last_at: Option<usize> = None;
+    let mut last_at: Option<(usize, usize)> = None;
     let mut best_at: Option<(usize, usize)> = None;
     let mut saw_colon = false;
 
     // Scan authority only (never crosses `/`, `?`, `#`, whitespace, unescaped quotes, parens,
-    // or newline/tab escapes). Permits JSON-escaped `\\` / `\"` / `\/` and `<`, `>`, `{`, `}`
-    // inside the password portion; once past `@` + a likely URL host, structural delimiters
-    // terminate the authority so adjacent HTML, JSON paths, or trailing `@` cannot cause
-    // over-redaction or fail-open leaks.
+    // or newline/tab escapes). Permits JSON/hex escapes (`\\`, `\"`, `\/`, `\uXXXX`, `\xHH`),
+    // shell-escaped punctuation (`\!`, `\$`), and `<`, `>`, `{`, `}` inside the password;
+    // treats `\u003a`/`\x3a`/`\:` as `:` and `\u0040`/`\x40`/`\@` as `@`.
     while k < limit {
         let b = bytes[k];
         if b == b'\\' {
-            if let Some(at) = last_at {
-                if is_valid_url_host(&bytes[at + 1..k]) {
+            if let Some((code, esc_len)) = parse_escaped_code_unit(bytes, k, limit) {
+                if code <= 0x0020 || code == 0x007f {
                     break;
                 }
-            }
-            if k + 1 < limit && matches!(bytes[k + 1], b'\\' | b'"' | b'/') {
-                k += 2;
+                if code == 0x003a {
+                    saw_colon = true;
+                    k += esc_len;
+                    continue;
+                }
+                if code == 0x0040 {
+                    record_at(bytes, k, k + esc_len, &mut last_at, &mut best_at);
+                    k += esc_len;
+                    continue;
+                }
+                let ends_auth = matches!(code, 0x002f | 0x003f | 0x0023 | 0x0022 | 0x0027 | 0x0060);
+                if !saw_colon && ends_auth {
+                    break;
+                }
+                if let Some((_, host_start)) = last_at {
+                    let host = &bytes[host_start..k];
+                    if (ends_auth && is_valid_url_host(host))
+                        || is_likely_url_host(host, b'\\', &bytes[k..limit])
+                    {
+                        break;
+                    }
+                }
+                k += esc_len;
                 continue;
+            }
+            if last_at.is_some_and(|(_, hs)| is_valid_url_host(&bytes[hs..k])) {
+                break;
+            }
+            if k + 1 < limit {
+                let next = bytes[k + 1];
+                if next == b':' {
+                    saw_colon = true;
+                    k += 2;
+                    continue;
+                }
+                if next == b'@' {
+                    record_at(bytes, k, k + 2, &mut last_at, &mut best_at);
+                    k += 2;
+                    continue;
+                }
+                if matches!(next, b'\\' | b'"' | b'/') || (saw_colon && next.is_ascii_punctuation())
+                {
+                    k += 2;
+                    continue;
+                }
             }
             break;
         }
-        if matches!(b, b'<' | b'>' | b'{' | b'}') {
-            if !saw_colon {
+        if matches!(b, b'<' | b'>' | b'{' | b'}' | b'(' | b')' | b',' | b';') {
+            if !saw_colon
+                || last_at
+                    .is_some_and(|(_, hs)| is_likely_url_host(&bytes[hs..k], b, &bytes[k..limit]))
+            {
                 break;
-            }
-            if let Some(at) = last_at {
-                if is_likely_url_host(&bytes[at + 1..k], b, &bytes[k..limit]) {
-                    break;
-                }
             }
             k += 1;
             continue;
         }
-        if b == b'/'
-            || b == b'?'
-            || b == b'#'
-            || b.is_ascii_whitespace()
-            || b == b'"'
-            || b == b'\''
-            || b == b'`'
-            || b == b')'
-            || b == b'('
-            || b == b','
-            || b == b';'
-        {
+        if matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'' | b'`') || b.is_ascii_whitespace() {
             break;
         }
         if b == b':' {
             saw_colon = true;
         } else if b == b'@' {
-            if let Some(prev_at) = last_at {
-                if let Some(host_end) = valid_host_end(bytes, prev_at, k) {
-                    best_at = Some((prev_at, host_end));
-                }
-            }
-            last_at = Some(k);
+            record_at(bytes, k, k + 1, &mut last_at, &mut best_at);
         }
         k += 1;
     }
     let scan_end = k;
     tick(scan_end - auth_start);
     let (at_pos, auth_end) = last_at
-        .and_then(|at| valid_host_end(bytes, at, scan_end).map(|end| (at, end)))
+        .and_then(|(at, host_start)| valid_host_end(bytes, host_start, scan_end).map(|e| (at, e)))
         .or(best_at)?;
 
-    // Require `user:pass` before `@` (first `:` separates user and pass).
+    // Require `user:pass` before `@` (first `:`, `\u003a`, `\x3a`, or `\:` separates user and pass).
     let userinfo = &bytes[auth_start..at_pos];
-    let colon_rel = userinfo.iter().position(|&b| b == b':')?;
+    let (colon_rel, pass_rel) = find_userinfo_colon(userinfo)?;
     let user = &userinfo[..colon_rel];
-    let pass = &userinfo[colon_rel + 1..];
+    let pass = &userinfo[pass_rel..];
     if user.is_empty() || pass.is_empty() {
         return None;
     }
@@ -183,14 +236,19 @@ fn is_valid_url_host(host: &[u8]) -> bool {
         })
 }
 
-fn valid_host_end(bytes: &[u8], at_pos: usize, scan_end: usize) -> Option<usize> {
-    let raw_host = &bytes[at_pos + 1..scan_end];
+fn valid_host_end(bytes: &[u8], host_start: usize, scan_end: usize) -> Option<usize> {
+    let raw_host = &bytes[host_start..scan_end];
     let host_len = raw_host
         .iter()
-        .position(|&b| matches!(b, b'<' | b'>' | b'{' | b'}' | b'\\'))
+        .position(|&b| {
+            matches!(
+                b,
+                b'<' | b'>' | b'{' | b'}' | b'\\' | b'(' | b')' | b',' | b';'
+            )
+        })
         .unwrap_or(raw_host.len());
     let host = &raw_host[..host_len];
-    is_valid_url_host(host).then_some(at_pos + 1 + host_len)
+    is_valid_url_host(host).then_some(host_start + host_len)
 }
 
 fn looks_like_html_tag(rest: &[u8]) -> bool {
@@ -213,11 +271,33 @@ fn looks_like_html_tag(rest: &[u8]) -> bool {
     false
 }
 
+fn looks_like_dotted_host(host: &[u8]) -> bool {
+    let Some(dot) = host.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    let tail = &host[dot + 1..];
+    let tld = match tail.iter().position(|&b| b == b':') {
+        Some(c) => &tail[..c],
+        None => tail,
+    };
+    if tld.len() >= 2 && tld.iter().all(|b| b.is_ascii_alphabetic()) {
+        return true;
+    }
+    let no_port = match host.iter().position(|&b| b == b':') {
+        Some(c) => &host[..c],
+        None => host,
+    };
+    no_port.split(|&b| b == b'.').count() == 4
+        && no_port
+            .split(|&b| b == b'.')
+            .all(|o| !o.is_empty() && o.iter().all(|b| b.is_ascii_digit()))
+}
+
 fn is_likely_url_host(host: &[u8], delim: u8, rest: &[u8]) -> bool {
     if !is_valid_url_host(host) {
         return false;
     }
-    if host.contains(&b'.')
+    if looks_like_dotted_host(host)
         || host.starts_with(b"[")
         || host.eq_ignore_ascii_case(b"localhost")
         || matches!(delim, b'>' | b'}')
@@ -234,21 +314,13 @@ fn is_likely_url_host(host: &[u8], delim: u8, rest: &[u8]) -> bool {
 }
 
 fn is_url_env_template(pass: &str) -> bool {
-    if let Some(rest) = pass.strip_prefix("${") {
-        if let Some(inner) = rest.strip_suffix('}') {
-            return !inner.is_empty()
-                && inner
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        }
-        return false;
+    if let Some(inner) = pass.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        return is_env_var_name(inner);
     }
     if let Some(rest) = pass.strip_prefix('$') {
         return !rest.is_empty()
             && rest.as_bytes()[0].is_ascii_uppercase()
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            && is_env_var_name(rest);
     }
     false
 }

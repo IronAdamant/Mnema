@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Embedded Velum `0.3.6` core sync (`src/velum/`, 38 files, stamp `b69971e0c5502ac9048d9025aab92a94e30da5690e5231939d9045734ce78e6d`):** Synced `src/velum/git_config.rs` (`d89ff66a293a9e75d1485fb6e32b1f891cdcfdd15b2ac82d3b8eff980af3d832`) verbatim from Velum `0.3.6` (`MR2-S-15`: UTF-8 BOM stripping, bare boolean `[core] autocrlf` & `[extensions] worktreeConfig` parsing, main-worktree `extensions.worktreeConfig` + `.git/config.worktree` lookup, and pre-canonicalisation component-wise symlink/reparse checks), updated `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verified with `velum embed-check src/velum`.
+- **Embedded Velum `0.3.5` core sync (`src/velum/`, 38 files, stamp `07557f3db76bd8a1350d23b5189cfbb3136a6f2e07a838efa382ddf31ba08db1`):** Synced all embedded `src/velum/` modules verbatim from Velum `0.3.5` (adding `git_config.rs` for Windows `core.autocrlf` preservation in `git_union`, `os_tools_resolve.rs` for trusted `ssh-keygen`/`git`/`taskkill`/sibling resolution, and oversized `>4 MiB` JSON-RPC `id` preservation in `mcp`/`mcp_dispatch`), updated `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verified with `velum embed-check src/velum`.
+- **Embedded Velum `0.3.4` core sync (`src/velum/`, 36 files, stamp `9d050961c80b5cee0ff9c37189ae74aa6f7b52d2edee09a1914b59099a01a73c`):** Synced all embedded `src/velum/` modules verbatim from Velum `0.3.4` (automatic prompt-sentinel defanging in `fence_stored_data`, expanded AWS IAM redaction prefixes, recursive proportional compaction, `git_union` env/executable hardening, UTF-8-safe Windows sysroot validation), updated `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verified with `velum embed-check src/velum`.
+- **Embedded Velum `0.3.3` core sync (`src/velum/`, 36 files, stamp `3e027c8e87e9caad14e156edaa6f2f470a9f35d603499c5d41481748ba1df4a7`):** Synced all embedded `src/velum/` modules verbatim from Velum `0.3.3` (JSON-safe `stored_data` fence defanging, Pass #2 privacy/root/TOML/HTTP/git-union hardening), updated `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verified with `velum embed-check src/velum`.
+
 ## 0.2.0 (2026-12-18)
 
 ### Security & HTTP Daemon Hardening

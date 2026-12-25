@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::memory::{
-    add_edge_if_absent, deprecate_target_preserving_valid_until, push_timeline_event,
+    add_edge_if_absent, deprecate_target_preserving_valid_until, push_timeline_event, redact_field,
     resolve_memory_id, should_add_inverse_referenced_by, MemoryError,
 };
 use crate::store::MnemaStore;
 use crate::types::{now_ms, EdgeType, MemoryDocEdge, MemoryEdge, MemoryGraphEdge, StoreSnapshot};
 use crate::velum::json::JsonValue;
+use crate::velum::privacy::PrivacyMode;
 
 fn resolve_doc_id(snapshot: &StoreSnapshot, doc_id_or_slug: &str) -> Result<String, MemoryError> {
     let needle = doc_id_or_slug.trim();
@@ -53,6 +54,25 @@ pub fn link_memories(
     edge_type: EdgeType,
     context: Option<String>,
 ) -> Result<MemoryEdge, MemoryError> {
+    link_memories_with_privacy(
+        store,
+        source,
+        target,
+        edge_type,
+        context,
+        PrivacyMode::Redact,
+    )
+}
+
+/// Privacy-aware [`link_memories`] scanning optional edge `context` under `privacy_mode`.
+pub fn link_memories_with_privacy(
+    store: &mut MnemaStore,
+    source: &str,
+    target: &str,
+    edge_type: EdgeType,
+    context: Option<String>,
+    privacy_mode: PrivacyMode,
+) -> Result<MemoryEdge, MemoryError> {
     if store.readonly {
         return Err(MemoryError::Storage("store is opened read-only".into()));
     }
@@ -64,6 +84,11 @@ pub fn link_memories(
             "use link_doc or link_atlas for document and graph edges".into(),
         ));
     }
+
+    let clean_context = match context {
+        Some(c) => Some(redact_field(&c, privacy_mode, "edge context")?),
+        None => None,
+    };
 
     let src_id = resolve_memory_id(&store.snapshot, source)?;
     let tgt_id = resolve_memory_id(&store.snapshot, target)?;
@@ -93,7 +118,7 @@ pub fn link_memories(
         edge_type,
         1.0,
         now,
-        context,
+        clean_context,
     );
 
     if should_add_inverse_referenced_by(edge_type) {
@@ -159,13 +184,25 @@ pub fn link_doc(
     doc_id: &str,
     relation: &str,
 ) -> Result<MemoryDocEdge, MemoryError> {
+    link_doc_with_privacy(store, memory_id, doc_id, relation, PrivacyMode::Redact)
+}
+
+/// Privacy-aware [`link_doc`] scanning `relation` under `privacy_mode`.
+pub fn link_doc_with_privacy(
+    store: &mut MnemaStore,
+    memory_id: &str,
+    doc_id: &str,
+    relation: &str,
+    privacy_mode: PrivacyMode,
+) -> Result<MemoryDocEdge, MemoryError> {
     if store.readonly {
         return Err(MemoryError::Storage("store is opened read-only".into()));
     }
-    let rel = relation.trim();
-    if rel.is_empty() {
+    let rel_raw = relation.trim();
+    if rel_raw.is_empty() {
         return Err(MemoryError::InvalidInput("relation cannot be empty".into()));
     }
+    let rel = redact_field(rel_raw, privacy_mode, "edge relation")?;
     let mem_id = resolve_memory_id(&store.snapshot, memory_id)?;
     let resolved_doc = resolve_doc_id(&store.snapshot, doc_id)?;
 
@@ -182,7 +219,7 @@ pub fn link_doc(
     let edge = MemoryDocEdge {
         memory_id: mem_id.clone(),
         doc_id: resolved_doc.clone(),
-        relation: rel.to_string(),
+        relation: rel.clone(),
         created_at_ms: now,
     };
 
@@ -199,7 +236,7 @@ pub fn link_doc(
     let payload = JsonValue::object(vec![
         ("memory_id", JsonValue::Str(mem_id)),
         ("doc_id", JsonValue::Str(resolved_doc)),
-        ("relation", JsonValue::Str(rel.to_string())),
+        ("relation", JsonValue::Str(rel)),
     ]);
     if let Err(err) = store.commit_frame("link_doc", &payload) {
         store.snapshot = backup;
@@ -217,15 +254,26 @@ pub fn link_atlas(
     atlas_ref: &str,
     relation: &str,
 ) -> Result<MemoryGraphEdge, MemoryError> {
+    link_atlas_with_privacy(store, memory_id, atlas_ref, relation, PrivacyMode::Redact)
+}
+
+/// Privacy-aware [`link_atlas`] scanning `atlas_ref` and `relation` under `privacy_mode`.
+pub fn link_atlas_with_privacy(
+    store: &mut MnemaStore,
+    memory_id: &str,
+    atlas_ref: &str,
+    relation: &str,
+    privacy_mode: PrivacyMode,
+) -> Result<MemoryGraphEdge, MemoryError> {
     if store.readonly {
         return Err(MemoryError::Storage("store is opened read-only".into()));
     }
-    let rel = relation.trim();
-    if rel.is_empty() {
+    let rel_raw = relation.trim();
+    if rel_raw.is_empty() {
         return Err(MemoryError::InvalidInput("relation cannot be empty".into()));
     }
-    let trimmed_ref = atlas_ref.trim();
-    let valid_atlas_ref = match trimmed_ref.strip_prefix("atlas:") {
+    let trimmed_ref_raw = atlas_ref.trim();
+    let valid_atlas_ref = match trimmed_ref_raw.strip_prefix("atlas:") {
         Some(rest) => match rest.split_once("::") {
             Some((repo, node)) => !repo.trim().is_empty() && !node.trim().is_empty(),
             None => false,
@@ -234,9 +282,11 @@ pub fn link_atlas(
     };
     if !valid_atlas_ref {
         return Err(MemoryError::InvalidInput(format!(
-            "invalid atlas_ref '{trimmed_ref}': expected format 'atlas:<repo>::<node_id>'"
+            "invalid atlas_ref '{trimmed_ref_raw}': expected format 'atlas:<repo>::<node_id>'"
         )));
     }
+    let rel = redact_field(rel_raw, privacy_mode, "edge relation")?;
+    let clean_ref = redact_field(trimmed_ref_raw, privacy_mode, "atlas_ref")?;
 
     let mem_id = resolve_memory_id(&store.snapshot, memory_id)?;
 
@@ -244,7 +294,7 @@ pub fn link_atlas(
         .snapshot
         .memory_graph_edges
         .iter()
-        .find(|e| e.memory_id == mem_id && e.atlas_ref == trimmed_ref && e.relation == rel)
+        .find(|e| e.memory_id == mem_id && e.atlas_ref == clean_ref && e.relation == rel)
     {
         return Ok(existing.clone());
     }
@@ -252,8 +302,8 @@ pub fn link_atlas(
     let now = now_ms();
     let edge = MemoryGraphEdge {
         memory_id: mem_id.clone(),
-        atlas_ref: trimmed_ref.to_string(),
-        relation: rel.to_string(),
+        atlas_ref: clean_ref.clone(),
+        relation: rel.clone(),
         created_at_ms: now,
     };
 
@@ -264,13 +314,13 @@ pub fn link_atlas(
         "link_atlas",
         &mem_id,
         "system",
-        format!("{mem_id} -[{rel}]-> {trimmed_ref}"),
+        format!("{mem_id} -[{rel}]-> {clean_ref}"),
     );
 
     let payload = JsonValue::object(vec![
         ("memory_id", JsonValue::Str(mem_id)),
-        ("atlas_ref", JsonValue::Str(trimmed_ref.to_string())),
-        ("relation", JsonValue::Str(rel.to_string())),
+        ("atlas_ref", JsonValue::Str(clean_ref)),
+        ("relation", JsonValue::Str(rel)),
     ]);
     if let Err(err) = store.commit_frame("link_atlas", &payload) {
         store.snapshot = backup;

@@ -246,8 +246,8 @@ pub(super) fn is_token_b64url(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-pub(super) fn is_aws_base32(b: u8) -> bool {
-    b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)
+pub(super) fn is_aws_key_char(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit()
 }
 
 pub(super) fn is_repeated_char(bytes: &[u8]) -> bool {

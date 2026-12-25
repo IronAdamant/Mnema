@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use crate::capture::{enqueue_observation, process_capture_batch, withdraw_batch};
+use crate::capture::{enqueue_observation, process_capture_batch, withdraw_batch_with_privacy};
+use crate::cli_help::{has_help_flag, subcommand_usage, usage_text};
 use crate::config::MnemaConfig;
 use crate::docs::{
     doc_delete, doc_duplicates, doc_get, doc_list, doc_search, doc_similar, doc_upsert,
@@ -17,12 +18,20 @@ use crate::docs::{
 };
 use crate::dream::run_dream_with_min_age;
 use crate::embedder::{build_embedder, build_embedder_readonly};
-use crate::graph::{link_atlas, link_doc, link_memories, related_walk};
-use crate::mcp::{doc_to_json, run_mcp_binary, skill_to_json};
-use crate::memory::{
-    conflict_candidates, forget_bulk, forget_memory, list_contradictions, remember,
-    supersede_memory, undo_contradiction, RememberRequest, SessionState,
+use crate::graph::{
+    link_atlas_with_privacy, link_doc_with_privacy, link_memories_with_privacy, related_walk,
 };
+use crate::mcp::{compute_store_health, doc_to_json, run_mcp_binary, skill_to_json};
+use crate::mcp_format::{
+    format_compact_recall_json_with_verbose, DEFAULT_COMPACT_MAX_BYTES, MAX_HIT_CONTENT_CHARS,
+};
+use crate::memory::{
+    conflict_candidates, forget_bulk, forget_memory_with_privacy, list_contradictions,
+    redact_field, redact_tags, remember, supersede_memory_with_privacy, undo_contradiction,
+    RememberRequest, SessionState,
+};
+use crate::project_root::resolve_project_root;
+use crate::recall_sync::{mnema_store_exists_on_disk, run_recall_sync_readonly, RecallSyncRequest};
 use crate::rooms::{
     consolidate_room, create_room, link_memory_to_room, list_tags, manage_room, room_memories,
     room_segments, room_summary, RoomAction,
@@ -39,6 +48,7 @@ use crate::types::{
     TrustTier, SCHEMA_VERSION,
 };
 use crate::vec_index::check_keys_file_integrity;
+use crate::velum::health::{HealthState, ReadyEnvelope};
 use crate::velum::json::JsonValue;
 use crate::velum::os_tools::{probe_binary, ToolLedgerEntry, ToolLedgerState};
 use crate::viewer::ViewerServer;
@@ -64,6 +74,10 @@ pub fn run_cli_captured(args: &[String]) -> (i32, String, String) {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                rest.extend_from_slice(&args[i..]);
+                break;
+            }
             "--home" => {
                 if let Some(v) = args.get(i + 1) {
                     home_override = Some(PathBuf::from(v));
@@ -99,19 +113,45 @@ pub fn run_cli_captured(args: &[String]) -> (i32, String, String) {
         return (0, format!("{}\n", usage_text()), String::new());
     };
     let sub_args = &rest[1..];
-    let home = resolve_default_home(home_override.as_deref());
+    match cmd {
+        "help" | "-h" | "--help" => {
+            if cmd == "help" {
+                if let Some(target) = sub_args.first().and_then(|s| subcommand_usage(s.as_str())) {
+                    return (0, format!("{target}\n"), String::new());
+                }
+            }
+            return (0, format!("{}\n", usage_text()), String::new());
+        }
+        "version" | "-V" | "--version" => {
+            return (
+                0,
+                format!(
+                    "mnema {} (schema v{})\n",
+                    env!("CARGO_PKG_VERSION"),
+                    SCHEMA_VERSION
+                ),
+                String::new(),
+            );
+        }
+        _ => {}
+    }
+    if let Some(usage) = subcommand_usage(cmd) {
+        if has_help_flag(sub_args) {
+            return (0, format!("{usage}\n"), String::new());
+        }
+    }
+    let home = match resolve_default_home(home_override.as_deref()) {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                2,
+                String::new(),
+                format!("error: invalid mnema home: {e}\n"),
+            )
+        }
+    };
 
     match cmd {
-        "help" | "-h" | "--help" => (0, format!("{}\n", usage_text()), String::new()),
-        "version" | "-V" | "--version" => (
-            0,
-            format!(
-                "mnema {} (schema v{})\n",
-                env!("CARGO_PKG_VERSION"),
-                SCHEMA_VERSION
-            ),
-            String::new(),
-        ),
         "serve" => {
             let mut forward = vec!["--home".to_string(), home.display().to_string()];
             forward.extend_from_slice(sub_args);
@@ -132,7 +172,7 @@ pub fn run_cli_captured(args: &[String]) -> (i32, String, String) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
         },
-        "init" => match cmd_init(&home) {
+        "init" => match cmd_init(&home, sub_args) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
         },
@@ -144,11 +184,15 @@ pub fn run_cli_captured(args: &[String]) -> (i32, String, String) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
         },
+        "recall-sync" => match cmd_recall_sync(&home, project_cfg.as_deref(), sub_args) {
+            Ok(out) => (0, out, String::new()),
+            Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
+        },
         "search" => match cmd_search(&home, project_cfg.as_deref(), sub_args) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
         },
-        "link" => match cmd_link(&home, sub_args) {
+        "link" => match cmd_link(&home, project_cfg.as_deref(), sub_args) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
         },
@@ -160,7 +204,7 @@ pub fn run_cli_captured(args: &[String]) -> (i32, String, String) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
         },
-        "supersede" => match cmd_supersede(&home, sub_args) {
+        "supersede" => match cmd_supersede(&home, project_cfg.as_deref(), sub_args) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
         },
@@ -212,10 +256,7 @@ pub fn run_cli_captured(args: &[String]) -> (i32, String, String) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
         },
-        "ready" => match cmd_ready(&home, project_cfg.as_deref(), sub_args) {
-            Ok(out) => (0, out, String::new()),
-            Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
-        },
+        "ready" => cmd_ready(&home, project_cfg.as_deref(), sub_args),
         "connect" => match cmd_connect(&home, sub_args) {
             Ok(out) => (0, out, String::new()),
             Err((code, err)) => (code, String::new(), format!("error: {err}\n")),
@@ -297,7 +338,13 @@ fn try_proxy_daemon(
     }
 }
 
-fn cmd_init(home: &Path) -> Result<String, (i32, String)> {
+fn cmd_init(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {}
+            other => return Err((2, format!("unknown init arg '{other}'"))),
+        }
+    }
     let cfg = MnemaConfig::load_or_init_home(home).map_err(|e| (1, e.to_string()))?;
     let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
     store.compact().map_err(|e| (1, e))?;
@@ -324,10 +371,20 @@ fn cmd_remember(
     let mut req = RememberRequest::default();
     let mut content_parts: Vec<String> = Vec::new();
     let mut as_json = false;
+    let mut after_dd = false;
 
     let mut i = 0;
     while i < args.len() {
+        if after_dd {
+            content_parts.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_dd = true;
+                i += 1;
+            }
             "--room" => {
                 req.room = Some(next_arg(args, &mut i, "--room")?);
             }
@@ -420,6 +477,14 @@ fn cmd_remember(
                 as_json = true;
                 i += 1;
             }
+            other if other.starts_with("--") => {
+                return Err((
+                    2,
+                    format!(
+                        "unknown remember flag '{other}' (pass `--` before text starting with `--`)"
+                    ),
+                ));
+            }
             other => {
                 content_parts.push(other.to_string());
                 i += 1;
@@ -473,18 +538,39 @@ fn cmd_recall(
     project_cfg: Option<&Path>,
     args: &[String],
 ) -> Result<String, (i32, String)> {
-    let cfg = load_cfg(home, project_cfg)?;
-    let mut q = RecallQuery {
-        strict_floor: cfg.strict_floor,
-        ..RecallQuery::default()
-    };
+    let mut q = RecallQuery::default();
+    let mut strict_floor_override: Option<f64> = None;
     let mut query_parts: Vec<String> = Vec::new();
     let mut as_json = false;
+    let mut verbose = false;
+    let mut project_root_raw: Option<PathBuf> = None;
+    let mut allow_home_root = false;
     let mut explicit_sources = false;
+    let mut after_dd = false;
 
     let mut i = 0;
     while i < args.len() {
+        if after_dd {
+            query_parts.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_dd = true;
+                i += 1;
+            }
+            "--project-root" => {
+                project_root_raw = Some(PathBuf::from(next_arg(args, &mut i, "--project-root")?));
+            }
+            "--allow-home-root" => {
+                allow_home_root = true;
+                i += 1;
+            }
+            "--verbose" => {
+                verbose = true;
+                i += 1;
+            }
             "--strategy" => {
                 let s = next_arg(args, &mut i, "--strategy")?;
                 q.strategy = Some(
@@ -546,9 +632,10 @@ fn cmd_recall(
             }
             "--strict-floor" => {
                 let s = next_arg(args, &mut i, "--strict-floor")?;
-                q.strict_floor = s
-                    .parse::<f64>()
-                    .map_err(|_| (2, format!("invalid strict-floor '{s}'")))?;
+                strict_floor_override = Some(
+                    s.parse::<f64>()
+                        .map_err(|_| (2, format!("invalid strict-floor '{s}'")))?,
+                );
             }
             "--at" => {
                 let s = next_arg(args, &mut i, "--at")?;
@@ -606,6 +693,9 @@ fn cmd_recall(
                 as_json = true;
                 i += 1;
             }
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown recall flag '{other}'")));
+            }
             other => {
                 query_parts.push(other.to_string());
                 i += 1;
@@ -613,31 +703,39 @@ fn cmd_recall(
         }
     }
 
+    let project_root =
+        resolve_project_root(project_root_raw.as_deref(), allow_home_root).map_err(|e| (2, e))?;
     q.query = query_parts.join(" ");
     if q.query.trim().is_empty() {
         return Err((2, "missing recall query (pass search terms)".to_string()));
     }
+    let (cfg, _) = MnemaConfig::load_home_readonly(home, project_cfg)
+        .map_err(|e| (1, format!("config error: {e}")))?;
+    q.strict_floor = strict_floor_override.unwrap_or(cfg.strict_floor);
     let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
     let mut search = SearchEngine::from_config_readonly(&cfg);
     search.reindex(&store.snapshot);
-    let outcome = search.recall_with_live(&store.snapshot, &cfg, &q, None, explicit_sources);
+    let outcome = search.recall_with_live(
+        &store.snapshot,
+        &cfg,
+        &q,
+        project_root.as_deref(),
+        explicit_sources,
+    );
     let hits = outcome.hits;
 
     if as_json {
         let eff = q.strategy.unwrap_or(cfg.default_strategy);
-        let arr: Vec<JsonValue> = hits.iter().map(|h| h.to_json()).collect();
-        let mut fields = vec![
-            ("strategy", JsonValue::Str(eff.as_str().to_string())),
-            ("count", JsonValue::Int(arr.len() as i64)),
-            ("hits", JsonValue::Array(arr)),
-        ];
-        if hits.is_empty() {
-            if let Some(why) = outcome.why_empty {
-                fields.push(("why_empty", JsonValue::Str(why)));
-            }
-        }
-        let val = JsonValue::object(fields);
-        Ok(format!("{}\n", val.to_json_string()))
+        let max_total = q.pack_budget.unwrap_or(DEFAULT_COMPACT_MAX_BYTES);
+        let body = format_compact_recall_json_with_verbose(
+            eff.as_str(),
+            &hits,
+            outcome.why_empty.as_deref(),
+            MAX_HIT_CONTENT_CHARS,
+            max_total,
+            verbose,
+        );
+        Ok(format!("{body}\n"))
     } else if hits.is_empty() {
         Ok(format!(
             "{}\n",
@@ -661,6 +759,102 @@ fn cmd_recall(
     }
 }
 
+fn cmd_recall_sync(
+    home: &Path,
+    project_cfg: Option<&Path>,
+    args: &[String],
+) -> Result<String, (i32, String)> {
+    let mut req = RecallSyncRequest::default();
+    let mut as_json = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut after_dd = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        if after_dd {
+            positional.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--" => {
+                after_dd = true;
+                i += 1;
+            }
+            "--workspace" | "--project-root" => {
+                req.workspace = Some(PathBuf::from(next_arg(args, &mut i, "--workspace")?));
+            }
+            "--allow-home-root" => {
+                req.allow_home_root = true;
+                i += 1;
+            }
+            "--text" => {
+                req.text = next_arg(args, &mut i, "--text")?;
+            }
+            "--context" => {
+                req.context_file = Some(PathBuf::from(next_arg(args, &mut i, "--context")?));
+            }
+            "--keywords" | "--keyword" => {
+                let raw = next_arg(args, &mut i, "--keywords")?;
+                for piece in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    req.keywords.push(piece.to_string());
+                }
+            }
+            "--room" => {
+                req.room = Some(next_arg(args, &mut i, "--room")?);
+            }
+            "--top-k" => {
+                let s = next_arg(args, &mut i, "--top-k")?;
+                req.top_k = s
+                    .parse::<usize>()
+                    .map_err(|_| (2, format!("invalid --top-k '{s}'")))?;
+            }
+            "--verbose" => {
+                req.verbose = true;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown recall-sync flag '{other}'")));
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    if req.text.trim().is_empty() && !positional.is_empty() {
+        req.text = positional.join(" ");
+    }
+
+    let result = run_recall_sync_readonly(home, project_cfg, &req).map_err(|e| (2, e))?;
+
+    if as_json {
+        Ok(format!("{}\n", result.to_json_string(req.verbose)))
+    } else if let Some(ref warn) = result.warning {
+        Ok(format!("warning: {warn}\n"))
+    } else if result.hits.is_empty() {
+        Ok("No recall-sync hits found.\n".to_string())
+    } else {
+        let mut out = String::new();
+        for (idx, h) in result.hits.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. [{} | score={:.4} | matched_by={}] {}\n",
+                idx + 1,
+                h.id,
+                h.score,
+                h.matched_by.join("+"),
+                h.title
+            ));
+        }
+        Ok(out)
+    }
+}
+
 fn cmd_search(
     home: &Path,
     project_cfg: Option<&Path>,
@@ -671,7 +865,11 @@ fn cmd_search(
     cmd_recall(home, project_cfg, &forwarded)
 }
 
-fn cmd_link(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
+fn cmd_link(
+    home: &Path,
+    project_cfg: Option<&Path>,
+    args: &[String],
+) -> Result<String, (i32, String)> {
     let mut positionals: Vec<String> = Vec::new();
     let mut edge_type_str = "related_to".to_string();
     let mut context: Option<String> = None;
@@ -679,10 +877,20 @@ fn cmd_link(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
     let mut atlas_ref: Option<String> = None;
     let mut relation: Option<String> = None;
     let mut as_json = false;
+    let mut after_dd = false;
 
     let mut i = 0;
     while i < args.len() {
+        if after_dd {
+            positionals.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_dd = true;
+                i += 1;
+            }
             "--type" | "--edge-type" => {
                 edge_type_str = next_arg(args, &mut i, "--type")?;
             }
@@ -702,6 +910,9 @@ fn cmd_link(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
                 as_json = true;
                 i += 1;
             }
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown link flag '{other}'")));
+            }
             other => {
                 positionals.push(other.to_string());
                 i += 1;
@@ -715,11 +926,13 @@ fn cmd_link(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
             "link requires <source> <target> (or --doc / --atlas)".to_string(),
         ));
     };
+    let cfg = load_cfg(home, project_cfg)?;
     let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
 
     if let Some(doc) = doc_id {
         let rel = relation.as_deref().unwrap_or("references_doc");
-        let e = link_doc(&mut store, source, &doc, rel).map_err(|e| (1, e.to_string()))?;
+        let e = link_doc_with_privacy(&mut store, source, &doc, rel, cfg.privacy_mode)
+            .map_err(|e| (1, e.to_string()))?;
         let val = JsonValue::object(vec![
             ("memory_id", JsonValue::Str(e.memory_id)),
             ("doc_id", JsonValue::Str(e.doc_id)),
@@ -730,7 +943,8 @@ fn cmd_link(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
 
     if let Some(aref) = atlas_ref {
         let rel = relation.as_deref().unwrap_or("references_graph");
-        let e = link_atlas(&mut store, source, &aref, rel).map_err(|e| (1, e.to_string()))?;
+        let e = link_atlas_with_privacy(&mut store, source, &aref, rel, cfg.privacy_mode)
+            .map_err(|e| (1, e.to_string()))?;
         let val = JsonValue::object(vec![
             ("memory_id", JsonValue::Str(e.memory_id)),
             ("atlas_ref", JsonValue::Str(e.atlas_ref)),
@@ -745,7 +959,8 @@ fn cmd_link(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
     let et = EdgeType::parse(&edge_type_str)
         .ok_or_else(|| (2, format!("invalid edge type '{edge_type_str}'")))?;
     let edge =
-        link_memories(&mut store, source, target, et, context).map_err(|e| (1, e.to_string()))?;
+        link_memories_with_privacy(&mut store, source, target, et, context, cfg.privacy_mode)
+            .map_err(|e| (1, e.to_string()))?;
     if as_json {
         let val = JsonValue::object(vec![
             ("id", JsonValue::Str(edge.id)),
@@ -771,9 +986,19 @@ fn cmd_related(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
     let mut id: Option<String> = None;
     let mut depth = 2usize;
     let mut limit = 50usize;
+    let mut after_dd = false;
     let mut i = 0;
     while i < args.len() {
+        if after_dd {
+            id = Some(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_dd = true;
+                i += 1;
+            }
             "--depth" => {
                 let s = next_arg(args, &mut i, "--depth")?;
                 depth = s.parse().map_err(|_| (2, format!("invalid depth '{s}'")))?;
@@ -784,6 +1009,9 @@ fn cmd_related(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
             }
             "--json" => {
                 i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown related flag '{other}'")));
             }
             other => {
                 id = Some(other.to_string());
@@ -809,10 +1037,20 @@ fn cmd_forget(
     let mut reason = "forgotten via cli".to_string();
     let mut actor: Option<String> = None;
     let mut as_json = false;
+    let mut after_dd = false;
 
     let mut i = 0;
     while i < args.len() {
+        if after_dd {
+            ids.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_dd = true;
+                i += 1;
+            }
             "--tombstone" => {
                 tombstone = true;
                 i += 1;
@@ -827,6 +1065,9 @@ fn cmd_forget(
                 as_json = true;
                 i += 1;
             }
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown forget flag '{other}'")));
+            }
             other => {
                 ids.push(other.to_string());
                 i += 1;
@@ -840,10 +1081,15 @@ fn cmd_forget(
     let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
 
     let recs = if ids.len() == 1 {
-        vec![
-            forget_memory(&mut store, &ids[0], tombstone, &reason, actor.as_deref())
-                .map_err(|e| (1, e.to_string()))?,
-        ]
+        vec![forget_memory_with_privacy(
+            &mut store,
+            &ids[0],
+            tombstone,
+            &reason,
+            actor.as_deref(),
+            cfg.privacy_mode,
+        )
+        .map_err(|e| (1, e.to_string()))?]
     } else {
         forget_bulk(
             &mut store,
@@ -872,17 +1118,34 @@ fn cmd_forget(
     }
 }
 
-fn cmd_supersede(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
+fn cmd_supersede(
+    home: &Path,
+    project_cfg: Option<&Path>,
+    args: &[String],
+) -> Result<String, (i32, String)> {
     let mut positionals: Vec<String> = Vec::new();
     let mut reason = String::new();
+    let mut after_dd = false;
     let mut i = 0;
     while i < args.len() {
+        if after_dd {
+            positionals.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_dd = true;
+                i += 1;
+            }
             "--reason" => {
                 reason = next_arg(args, &mut i, "--reason")?;
             }
             "--json" => {
                 i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown supersede flag '{other}'")));
             }
             other => {
                 positionals.push(other.to_string());
@@ -893,9 +1156,16 @@ fn cmd_supersede(home: &Path, args: &[String]) -> Result<String, (i32, String)> 
     if positionals.len() < 2 {
         return Err((2, "supersede requires <new_id> <old_id>".to_string()));
     }
+    let cfg = load_cfg(home, project_cfg)?;
     let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
-    let edge = supersede_memory(&mut store, &positionals[0], &positionals[1], &reason)
-        .map_err(|e| (1, e.to_string()))?;
+    let edge = supersede_memory_with_privacy(
+        &mut store,
+        &positionals[0],
+        &positionals[1],
+        &reason,
+        cfg.privacy_mode,
+    )
+    .map_err(|e| (1, e.to_string()))?;
     let val = JsonValue::object(vec![
         ("edge_id", JsonValue::Str(edge.id)),
         ("new_id", JsonValue::Str(edge.source_id)),
@@ -987,15 +1257,30 @@ fn cmd_room(
     };
     let rest = &args[1..];
     match sub {
+        "help" => Ok(format!("{}\n", subcommand_usage("room").unwrap_or(""))),
         "create" => {
             let mut name: Option<String> = None;
             let mut desc = String::new();
             let mut aliases = Vec::new();
+            let mut after_dd = false;
             let mut i = 0;
             while i < rest.len() {
+                if after_dd {
+                    name = Some(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
                 match rest[i].as_str() {
+                    "--" => {
+                        after_dd = true;
+                        i += 1;
+                    }
                     "--description" | "--desc" => desc = next_arg(rest, &mut i, "--description")?,
                     "--alias" => aliases.push(next_arg(rest, &mut i, "--alias")?),
+                    "--json" => i += 1,
+                    other if other.starts_with("--") => {
+                        return Err((2, format!("unknown room create flag '{other}'")));
+                    }
                     other => {
                         name = Some(other.to_string());
                         i += 1;
@@ -1005,6 +1290,13 @@ fn cmd_room(
             let Some(n) = name else {
                 return Err((2, "room create requires <name>".to_string()));
             };
+            let cfg = load_cfg(home, None)?;
+            let n =
+                redact_field(&n, cfg.privacy_mode, "room name").map_err(|e| (1, e.to_string()))?;
+            let desc = redact_field(&desc, cfg.privacy_mode, "room description")
+                .map_err(|e| (1, e.to_string()))?;
+            let aliases =
+                redact_tags(&aliases, cfg.privacy_mode).map_err(|e| (1, e.to_string()))?;
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
             let r = create_room(&mut store, &n, &desc, aliases).map_err(|e| (1, e.to_string()))?;
             Ok(format!(
@@ -1018,6 +1310,7 @@ fn cmd_room(
             ))
         }
         "list" => {
+            reject_flag_only_extras(rest, "room list")?;
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
             let items: Vec<JsonValue> = store
                 .snapshot
@@ -1046,89 +1339,112 @@ fn cmd_room(
             ))
         }
         "rename" => {
-            if rest.len() < 2 {
+            let pos = collect_positionals(rest, "room rename")?;
+            if pos.len() < 2 {
                 return Err((2, "room rename requires <room> <new_name>".to_string()));
             }
+            let cfg = load_cfg(home, None)?;
+            let new_name = redact_field(&pos[1], cfg.privacy_mode, "room new_name")
+                .map_err(|e| (1, e.to_string()))?;
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
-            let v = manage_room(
-                &mut store,
-                &rest[0],
-                RoomAction::Rename {
-                    new_name: rest[1].clone(),
-                },
-            )
-            .map_err(|e| (1, e.to_string()))?;
+            let v = manage_room(&mut store, &pos[0], RoomAction::Rename { new_name })
+                .map_err(|e| (1, e.to_string()))?;
             Ok(format!("{}\n", v.to_json_pretty()))
         }
         "alias" => {
-            if rest.len() < 2 {
+            let pos = collect_positionals(rest, "room alias")?;
+            if pos.len() < 2 {
                 return Err((2, "room alias requires <room> <alias>".to_string()));
             }
+            let cfg = load_cfg(home, None)?;
+            let alias = redact_field(&pos[1], cfg.privacy_mode, "room alias")
+                .map_err(|e| (1, e.to_string()))?;
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
-            let v = manage_room(
-                &mut store,
-                &rest[0],
-                RoomAction::AddAlias {
-                    alias: rest[1].clone(),
-                },
-            )
-            .map_err(|e| (1, e.to_string()))?;
+            let v = manage_room(&mut store, &pos[0], RoomAction::AddAlias { alias })
+                .map_err(|e| (1, e.to_string()))?;
             Ok(format!("{}\n", v.to_json_pretty()))
         }
         "unalias" => {
-            if rest.len() < 2 {
+            let pos = collect_positionals(rest, "room unalias")?;
+            if pos.len() < 2 {
                 return Err((2, "room unalias requires <room> <alias>".to_string()));
             }
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
             let v = manage_room(
                 &mut store,
-                &rest[0],
+                &pos[0],
                 RoomAction::RemoveAlias {
-                    alias: rest[1].clone(),
+                    alias: pos[1].clone(),
                 },
             )
             .map_err(|e| (1, e.to_string()))?;
             Ok(format!("{}\n", v.to_json_pretty()))
         }
         "describe" => {
-            if rest.len() < 2 {
+            let pos = collect_positionals(rest, "room describe")?;
+            if pos.len() < 2 {
                 return Err((2, "room describe requires <room> <description>".to_string()));
             }
+            let cfg = load_cfg(home, None)?;
+            let description =
+                redact_field(&pos[1..].join(" "), cfg.privacy_mode, "room description")
+                    .map_err(|e| (1, e.to_string()))?;
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
-            let v = manage_room(
-                &mut store,
-                &rest[0],
-                RoomAction::Describe {
-                    description: rest[1..].join(" "),
-                },
-            )
-            .map_err(|e| (1, e.to_string()))?;
+            let v = manage_room(&mut store, &pos[0], RoomAction::Describe { description })
+                .map_err(|e| (1, e.to_string()))?;
             Ok(format!("{}\n", v.to_json_pretty()))
         }
         "delete" => {
-            let Some(room) = rest.first() else {
+            let mut pos = Vec::new();
+            let mut reassign_to: Option<String> = None;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                if after_dd {
+                    pos.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--" => {
+                        after_dd = true;
+                        i += 1;
+                    }
+                    "--reassign-to" => reassign_to = Some(next_arg(rest, &mut i, "--reassign-to")?),
+                    "--json" => i += 1,
+                    other if other.starts_with("--") => {
+                        return Err((2, format!("unknown room delete flag '{other}'")));
+                    }
+                    other => {
+                        pos.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            let Some(room) = pos.first() else {
                 return Err((2, "room delete requires <room>".to_string()));
             };
-            let reassign_to = rest
-                .windows(2)
-                .find(|w| w[0] == "--reassign-to")
-                .map(|w| w[1].clone());
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
             let v = manage_room(&mut store, room, RoomAction::Delete { reassign_to })
                 .map_err(|e| (1, e.to_string()))?;
             Ok(format!("{}\n", v.to_json_pretty()))
         }
         "link" => {
-            if rest.len() < 2 {
+            let pos = collect_positionals(rest, "room link")?;
+            if pos.len() < 2 {
                 return Err((2, "room link requires <memory_id> <room>".to_string()));
             }
+            let cfg = load_cfg(home, None)?;
+            let room_clean =
+                redact_field(&pos[1], cfg.privacy_mode, "room").map_err(|e| (1, e.to_string()))?;
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
-            let rec = link_memory_to_room(&mut store, &rest[0], &rest[1])
+            let rec = link_memory_to_room(&mut store, &pos[0], &room_clean)
                 .map_err(|e| (1, e.to_string()))?;
             Ok(format!("{}\n", rec.to_json().to_json_pretty()))
         }
         "memories" => {
-            let Some(room) = rest.first() else {
+            let pos = collect_positionals(rest, "room memories")?;
+            let Some(room) = pos.first() else {
                 return Err((2, "room memories requires <room>".to_string()));
             };
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1146,7 +1462,8 @@ fn cmd_room(
             ))
         }
         "segments" => {
-            let Some(room) = rest.first() else {
+            let pos = collect_positionals(rest, "room segments")?;
+            let Some(room) = pos.first() else {
                 return Err((2, "room segments requires <room>".to_string()));
             };
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1164,10 +1481,38 @@ fn cmd_room(
             ))
         }
         "summary" => {
-            let Some(room) = rest.first() else {
+            let mut pos = Vec::new();
+            let mut persist = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                if after_dd {
+                    pos.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--" => {
+                        after_dd = true;
+                        i += 1;
+                    }
+                    "--persist" => {
+                        persist = true;
+                        i += 1;
+                    }
+                    "--json" => i += 1,
+                    other if other.starts_with("--") => {
+                        return Err((2, format!("unknown room summary flag '{other}'")));
+                    }
+                    other => {
+                        pos.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            let Some(room) = pos.first() else {
                 return Err((2, "room summary requires <room>".to_string()));
             };
-            let persist = rest.iter().any(|a| a == "--persist");
             let cfg = load_cfg(home, project_cfg)?;
             let emb = build_embedder(&cfg);
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
@@ -1176,7 +1521,8 @@ fn cmd_room(
             Ok(format!("{}\n", v.to_json_pretty()))
         }
         "consolidate" => {
-            let Some(room) = rest.first() else {
+            let pos = collect_positionals(rest, "room consolidate")?;
+            let Some(room) = pos.first() else {
                 return Err((2, "room consolidate requires <room>".to_string()));
             };
             let cfg = load_cfg(home, project_cfg)?;
@@ -1195,6 +1541,7 @@ fn cmd_room(
             ))
         }
         "tags" => {
+            reject_flag_only_extras(rest, "room tags")?;
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
             let arr: Vec<JsonValue> = list_tags(&store.snapshot)
                 .into_iter()
@@ -1227,6 +1574,7 @@ fn cmd_doc(
     };
     let rest = &args[1..];
     match sub {
+        "help" => Ok(format!("{}\n", subcommand_usage("doc").unwrap_or(""))),
         "upsert" => {
             let mut req = DocUpsertRequest::default();
             let mut file_path: Option<PathBuf> = None;
@@ -1244,6 +1592,7 @@ fn cmd_doc(
                     }
                     "--room" => req.room = Some(next_arg(rest, &mut i, "--room")?),
                     "--tag" => req.tags.push(next_arg(rest, &mut i, "--tag")?),
+                    "--json" => i += 1,
                     other => return Err((2, format!("unknown doc upsert arg '{other}'"))),
                 }
             }
@@ -1259,7 +1608,8 @@ fn cmd_doc(
             Ok(format!("{}\n", doc_to_json(&doc).to_json_pretty()))
         }
         "get" => {
-            let Some(key) = rest.first() else {
+            let pos = collect_positionals(rest, "doc get")?;
+            let Some(key) = pos.first() else {
                 return Err((2, "doc get requires <id_or_slug>".to_string()));
             };
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1274,7 +1624,8 @@ fn cmd_doc(
                 match rest[i].as_str() {
                     "--prefix" => prefix = Some(next_arg(rest, &mut i, "--prefix")?),
                     "--room" => room = Some(next_arg(rest, &mut i, "--room")?),
-                    _ => i += 1,
+                    "--json" => i += 1,
+                    other => return Err((2, format!("unknown doc list arg '{other}'"))),
                 }
             }
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1293,7 +1644,8 @@ fn cmd_doc(
             ))
         }
         "search" => {
-            let q = rest.join(" ");
+            let pos = collect_positionals(rest, "doc search")?;
+            let q = pos.join(" ");
             let cfg = load_cfg(home, project_cfg)?;
             let emb = build_embedder_readonly(&cfg);
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1312,7 +1664,8 @@ fn cmd_doc(
             ))
         }
         "similar" => {
-            let Some(key) = rest.first() else {
+            let pos = collect_positionals(rest, "doc similar")?;
+            let Some(key) = pos.first() else {
                 return Err((2, "doc similar requires <id_or_slug>".to_string()));
             };
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1332,11 +1685,20 @@ fn cmd_doc(
             ))
         }
         "duplicates" => {
-            let threshold = rest
-                .windows(2)
-                .find(|w| w[0] == "--threshold")
-                .and_then(|w| w[1].parse::<f64>().ok())
-                .unwrap_or(0.92);
+            let mut threshold = 0.92_f64;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--threshold" => {
+                        let s = next_arg(rest, &mut i, "--threshold")?;
+                        threshold = s
+                            .parse::<f64>()
+                            .map_err(|_| (2, format!("invalid threshold '{s}'")))?;
+                    }
+                    "--json" => i += 1,
+                    other => return Err((2, format!("unknown doc duplicates arg '{other}'"))),
+                }
+            }
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
             let groups: Vec<JsonValue> = doc_duplicates(&store.snapshot, threshold)
                 .into_iter()
@@ -1349,7 +1711,8 @@ fn cmd_doc(
             ))
         }
         "delete" => {
-            let Some(key) = rest.first() else {
+            let pos = collect_positionals(rest, "doc delete")?;
+            let Some(key) = pos.first() else {
                 return Err((2, "doc delete requires <id_or_slug>".to_string()));
             };
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
@@ -1357,7 +1720,8 @@ fn cmd_doc(
             Ok(format!("deleted document {} ({})\n", doc.slug, doc.id))
         }
         "export-obsidian" => {
-            let Some(key) = rest.first() else {
+            let pos = collect_positionals(rest, "doc export-obsidian")?;
+            let Some(key) = pos.first() else {
                 return Err((2, "doc export-obsidian requires <id_or_slug>".to_string()));
             };
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1382,13 +1746,19 @@ fn cmd_skill(
     };
     let rest = &args[1..];
     match sub {
+        "help" => Ok(format!("{}\n", subcommand_usage("skill").unwrap_or(""))),
         "list" => {
-            let status = rest
-                .windows(2)
-                .find(|w| w[0] == "--status")
-                .map(|w| w[1].as_str());
+            let mut status: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--status" => status = Some(next_arg(rest, &mut i, "--status")?),
+                    "--json" => i += 1,
+                    other => return Err((2, format!("unknown skill list arg '{other}'"))),
+                }
+            }
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
-            let items: Vec<JsonValue> = skill_list(&store.snapshot, status)
+            let items: Vec<JsonValue> = skill_list(&store.snapshot, status.as_deref())
                 .iter()
                 .map(skill_to_json)
                 .collect();
@@ -1398,7 +1768,8 @@ fn cmd_skill(
             ))
         }
         "show" => {
-            let Some(key) = rest.first() else {
+            let pos = collect_positionals(rest, "skill show")?;
+            let Some(key) = pos.first() else {
                 return Err((2, "skill show requires <id_or_name>".to_string()));
             };
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1406,7 +1777,8 @@ fn cmd_skill(
             Ok(format!("{}\n", skill_to_json(&s).to_json_pretty()))
         }
         "search" => {
-            let q = rest.join(" ");
+            let pos = collect_positionals(rest, "skill search")?;
+            let q = pos.join(" ");
             let cfg = load_cfg(home, project_cfg)?;
             let emb = build_embedder_readonly(&cfg);
             let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
@@ -1425,7 +1797,8 @@ fn cmd_skill(
             ))
         }
         "similar" => {
-            let Some(key) = rest.first() else {
+            let pos = collect_positionals(rest, "skill similar")?;
+            let Some(key) = pos.first() else {
                 return Err((2, "skill similar requires <id_or_name>".to_string()));
             };
             let cfg = load_cfg(home, project_cfg)?;
@@ -1463,6 +1836,7 @@ fn cmd_skill(
                     "--content" => content = Some(next_arg(rest, &mut i, "--content")?),
                     "--name" => name = Some(next_arg(rest, &mut i, "--name")?),
                     "--author" => author = next_arg(rest, &mut i, "--author")?,
+                    "--json" => i += 1,
                     other => return Err((2, format!("unknown skill propose arg '{other}'"))),
                 }
             }
@@ -1491,46 +1865,47 @@ fn cmd_skill(
                 .to_json_pretty()
             ))
         }
-        "approve" => {
-            if rest.len() < 2 {
-                return Err((
-                    2,
-                    "skill approve requires <id_or_name> <version>".to_string(),
-                ));
+        "approve" | "revert" => {
+            let mut pos = Vec::new();
+            let mut actor = "cli-admin".to_string();
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                if after_dd {
+                    pos.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--" => {
+                        after_dd = true;
+                        i += 1;
+                    }
+                    "--actor" => actor = next_arg(rest, &mut i, "--actor")?,
+                    "--json" => i += 1,
+                    other if other.starts_with("--") => {
+                        return Err((2, format!("unknown skill {sub} flag '{other}'")));
+                    }
+                    other => {
+                        pos.push(other.to_string());
+                        i += 1;
+                    }
+                }
             }
-            let ver: u32 = rest[1]
+            if pos.len() < 2 {
+                return Err((2, format!("skill {sub} requires <id_or_name> <version>")));
+            }
+            let ver: u32 = pos[1]
                 .parse()
-                .map_err(|_| (2, format!("invalid version '{}'", rest[1])))?;
-            let actor = rest
-                .windows(2)
-                .find(|w| w[0] == "--actor")
-                .map(|w| w[1].as_str())
-                .unwrap_or("cli-admin");
+                .map_err(|_| (2, format!("invalid version '{}'", pos[1])))?;
             let cfg = load_cfg(home, project_cfg)?;
             let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
-            let skill = skill_approve(&mut store, &cfg, &rest[0], ver, actor, false)
-                .map_err(|e| (1, e.to_string()))?;
-            Ok(format!("{}\n", skill_to_json(&skill).to_json_pretty()))
-        }
-        "revert" => {
-            if rest.len() < 2 {
-                return Err((
-                    2,
-                    "skill revert requires <id_or_name> <version>".to_string(),
-                ));
+            let skill = if sub == "approve" {
+                skill_approve(&mut store, &cfg, &pos[0], ver, &actor, false)
+            } else {
+                skill_revert(&mut store, &cfg, &pos[0], ver, &actor, false)
             }
-            let ver: u32 = rest[1]
-                .parse()
-                .map_err(|_| (2, format!("invalid version '{}'", rest[1])))?;
-            let actor = rest
-                .windows(2)
-                .find(|w| w[0] == "--actor")
-                .map(|w| w[1].as_str())
-                .unwrap_or("cli-admin");
-            let cfg = load_cfg(home, project_cfg)?;
-            let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
-            let skill = skill_revert(&mut store, &cfg, &rest[0], ver, actor, false)
-                .map_err(|e| (1, e.to_string()))?;
+            .map_err(|e| (1, e.to_string()))?;
             Ok(format!("{}\n", skill_to_json(&skill).to_json_pretty()))
         }
         other => Err((2, format!("unknown skill subcommand '{other}'"))),
@@ -1549,19 +1924,31 @@ fn cmd_capture(
         ));
     };
     let rest = &args[1..];
-    let cfg = load_cfg(home, project_cfg)?;
-    let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
-
     match sub {
+        "help" => Ok(format!("{}\n", subcommand_usage("capture").unwrap_or(""))),
         "enqueue" => {
             let mut session_id = "cli".to_string();
             let mut role = "user".to_string();
             let mut parts = Vec::new();
+            let mut after_dd = false;
             let mut i = 0;
             while i < rest.len() {
+                if after_dd {
+                    parts.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
                 match rest[i].as_str() {
+                    "--" => {
+                        after_dd = true;
+                        i += 1;
+                    }
                     "--session" => session_id = next_arg(rest, &mut i, "--session")?,
                     "--role" => role = next_arg(rest, &mut i, "--role")?,
+                    "--json" => i += 1,
+                    other if other.starts_with("--") => {
+                        return Err((2, format!("unknown capture enqueue flag '{other}'")));
+                    }
                     other => {
                         parts.push(other.to_string());
                         i += 1;
@@ -1569,6 +1956,8 @@ fn cmd_capture(
                 }
             }
             let content = parts.join(" ");
+            let cfg = load_cfg(home, project_cfg)?;
+            let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
             let (obs, is_new) =
                 enqueue_observation(&mut store, &cfg, &session_id, &role, &content, None)
                     .map_err(|e| (1, e.to_string()))?;
@@ -1582,26 +1971,66 @@ fn cmd_capture(
             ))
         }
         "process" => {
-            let max_items = rest
-                .windows(2)
-                .find(|w| w[0] == "--max")
-                .and_then(|w| w[1].parse::<usize>().ok())
-                .unwrap_or(50);
+            let mut max_items = 50usize;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--max" => {
+                        let s = next_arg(rest, &mut i, "--max")?;
+                        max_items = s
+                            .parse::<usize>()
+                            .map_err(|_| (2, format!("invalid --max '{s}'")))?;
+                    }
+                    "--json" => i += 1,
+                    other => return Err((2, format!("unknown capture process arg '{other}'"))),
+                }
+            }
+            let cfg = load_cfg(home, project_cfg)?;
+            let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
             let emb = build_embedder(&cfg);
             let report = process_capture_batch(&mut store, &cfg, emb.as_ref(), max_items, None)
                 .map_err(|e| (1, e.to_string()))?;
             Ok(format!("{}\n", report.to_json().to_json_pretty()))
         }
         "withdraw" => {
-            let Some(batch_id) = rest.first() else {
+            let mut pos = Vec::new();
+            let mut actor: Option<String> = None;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                if after_dd {
+                    pos.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--" => {
+                        after_dd = true;
+                        i += 1;
+                    }
+                    "--actor" => actor = Some(next_arg(rest, &mut i, "--actor")?),
+                    "--json" => i += 1,
+                    other if other.starts_with("--") => {
+                        return Err((2, format!("unknown capture withdraw flag '{other}'")));
+                    }
+                    other => {
+                        pos.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            let Some(batch_id) = pos.first() else {
                 return Err((2, "capture withdraw requires <batch_id>".to_string()));
             };
-            let actor = rest
-                .windows(2)
-                .find(|w| w[0] == "--actor")
-                .map(|w| w[1].as_str());
-            let count =
-                withdraw_batch(&mut store, batch_id, actor).map_err(|e| (1, e.to_string()))?;
+            let cfg = load_cfg(home, project_cfg)?;
+            let mut store = MnemaStore::open(home).map_err(|e| (1, e))?;
+            let count = withdraw_batch_with_privacy(
+                &mut store,
+                batch_id,
+                actor.as_deref(),
+                cfg.privacy_mode,
+            )
+            .map_err(|e| (1, e.to_string()))?;
             Ok(format!(
                 "{}\n",
                 JsonValue::object(vec![
@@ -1708,16 +2137,55 @@ fn cmd_tandem_sync(
     project_cfg: Option<&Path>,
     args: &[String],
 ) -> Result<String, (i32, String)> {
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut raw_roots: Vec<PathBuf> = Vec::new();
+    let mut project_root_raw: Option<PathBuf> = None;
+    let mut allow_home_root = false;
+    let mut after_dd = false;
     let mut i = 0;
     while i < args.len() {
+        if after_dd {
+            raw_roots.push(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
-            "--root" => roots.push(PathBuf::from(next_arg(args, &mut i, "--root")?)),
-            "--json" => i += 1,
-            other => {
-                roots.push(PathBuf::from(other));
+            "--" => {
+                after_dd = true;
                 i += 1;
             }
+            "--root" => raw_roots.push(PathBuf::from(next_arg(args, &mut i, "--root")?)),
+            "--project-root" => {
+                project_root_raw = Some(PathBuf::from(next_arg(args, &mut i, "--project-root")?));
+            }
+            "--allow-home-root" => {
+                allow_home_root = true;
+                i += 1;
+            }
+            "--json" => i += 1,
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown tandem-sync flag '{other}'")));
+            }
+            other => {
+                raw_roots.push(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(raw_roots.len() + 1);
+    for raw in &raw_roots {
+        if let Some(clean) =
+            resolve_project_root(Some(raw.as_path()), allow_home_root).map_err(|e| (2, e))?
+        {
+            if !roots.contains(&clean) {
+                roots.push(clean);
+            }
+        }
+    }
+    if let Some(root) =
+        resolve_project_root(project_root_raw.as_deref(), allow_home_root).map_err(|e| (2, e))?
+    {
+        if !roots.contains(&root) {
+            roots.push(root);
         }
     }
     if roots.is_empty() {
@@ -1756,22 +2224,34 @@ fn cmd_import(
     project_cfg: Option<&Path>,
     args: &[String],
 ) -> Result<String, (i32, String)> {
-    let cfg = load_cfg(home, project_cfg)?;
     let mut file_path: Option<PathBuf> = None;
-    let mut dedup_content = cfg.write_safety.import_dedup_content;
+    let mut dedup_override: Option<bool> = None;
+    let mut after_dd = false;
 
     let mut i = 0;
     while i < args.len() {
+        if after_dd {
+            file_path = Some(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_dd = true;
+                i += 1;
+            }
             "--full" => i += 1,
             "--file" | "-f" => file_path = Some(PathBuf::from(next_arg(args, &mut i, "--file")?)),
             "--dedup-content" => {
-                dedup_content = true;
+                dedup_override = Some(true);
                 i += 1;
             }
             "--no-dedup-content" => {
-                dedup_content = false;
+                dedup_override = Some(false);
                 i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown import flag '{other}'")));
             }
             other => {
                 file_path = Some(PathBuf::from(other));
@@ -1779,6 +2259,8 @@ fn cmd_import(
             }
         }
     }
+    let cfg = load_cfg(home, project_cfg)?;
+    let dedup_content = dedup_override.unwrap_or(cfg.write_safety.import_dedup_content);
 
     let ndjson = match file_path {
         Some(p) => fs::read_to_string(&p)
@@ -1867,8 +2349,14 @@ fn collect_tool_ledger() -> Vec<ToolLedgerEntry> {
 fn cmd_doctor(
     home: &Path,
     project_cfg: Option<&Path>,
-    _args: &[String],
+    args: &[String],
 ) -> Result<String, (i32, String)> {
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {}
+            other => return Err((2, format!("unknown doctor arg '{other}'"))),
+        }
+    }
     let mut issues: Vec<String> = Vec::new();
     let cfg_res = MnemaConfig::load_home_readonly(home, project_cfg);
     let (cfg_ok, backup_max_age_days) = match &cfg_res {
@@ -1971,66 +2459,165 @@ fn cmd_doctor(
     Ok(format!("{}\n", report.to_json_pretty()))
 }
 
-fn cmd_ready(
+fn ready_error_envelope(
     home: &Path,
-    project_cfg: Option<&Path>,
-    _args: &[String],
-) -> Result<String, (i32, String)> {
-    let (cfg, _) = MnemaConfig::load_home_readonly(home, project_cfg)
-        .map_err(|e| (1, format!("config error: {e}")))?;
-    let store = MnemaStore::open_readonly(home).map_err(|e| (1, e))?;
+    project_root: Option<&Path>,
+    summary: String,
+    fix: &str,
+) -> String {
+    let tool_ledger: Vec<JsonValue> = collect_tool_ledger()
+        .into_iter()
+        .map(|e| e.to_json())
+        .collect();
+    let env = ReadyEnvelope::new(
+        "mnema",
+        env!("CARGO_PKG_VERSION"),
+        HealthState::Error,
+        summary,
+    )
+    .with_fix(fix);
+    let mut val = env.to_json();
+    val.set_key("schema_version", JsonValue::Int(i64::from(SCHEMA_VERSION)));
+    val.set_key("home_dir", JsonValue::Str(home.display().to_string()));
+    val.set_key("tool_ledger", JsonValue::Array(tool_ledger));
+    if let Some(root) = project_root {
+        val.set_key("project_root", JsonValue::Str(root.display().to_string()));
+    }
+    format!("{}\n", val.to_json_string())
+}
+
+fn cmd_ready(home: &Path, project_cfg: Option<&Path>, args: &[String]) -> (i32, String, String) {
+    let mut project_root_raw: Option<PathBuf> = None;
+    let mut allow_home_root = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" | "--verbose" => {
+                i += 1;
+            }
+            "--project-root" => match next_arg(args, &mut i, "--project-root") {
+                Ok(v) => project_root_raw = Some(PathBuf::from(v)),
+                Err((code, e)) => return (code, String::new(), format!("error: {e}\n")),
+            },
+            "--allow-home-root" => {
+                allow_home_root = true;
+                i += 1;
+            }
+            other => {
+                return (
+                    2,
+                    String::new(),
+                    format!("error: unknown ready arg '{other}'\n"),
+                );
+            }
+        }
+    }
+
+    let project_root = match resolve_project_root(project_root_raw.as_deref(), allow_home_root) {
+        Ok(r) => r,
+        Err(e) => return (2, String::new(), format!("error: {e}\n")),
+    };
+
+    let (cfg, _) = match MnemaConfig::load_home_readonly(home, project_cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            let out = ready_error_envelope(
+                home,
+                project_root.as_deref(),
+                format!("config error: {e}"),
+                "Fix or regenerate mnema.toml (run `mnema doctor` for details).",
+            );
+            return (1, out, String::new());
+        }
+    };
+    if let Err(e) = MnemaStore::verify_wal_recovery(home) {
+        let out = ready_error_envelope(
+            home,
+            project_root.as_deref(),
+            e,
+            "Run `mnema doctor` to inspect store corruption or restore from backup.",
+        );
+        return (1, out, String::new());
+    }
+    let keys_path = home.join("vectors.keys");
+    if keys_path.symlink_metadata().is_ok() {
+        if let Err(e) = check_keys_file_integrity(&keys_path) {
+            let out = ready_error_envelope(
+                home,
+                project_root.as_deref(),
+                format!("corrupt vectors.keys: {e}"),
+                "Run `mnema doctor` to inspect vector sidecar corruption or rebuild vectors.",
+            );
+            return (1, out, String::new());
+        }
+    }
+    let store = match MnemaStore::open_readonly(home) {
+        Ok(s) => s,
+        Err(e) => {
+            let out = ready_error_envelope(
+                home,
+                project_root.as_deref(),
+                e,
+                "Run `mnema doctor` to inspect store corruption or restore from backup.",
+            );
+            return (1, out, String::new());
+        }
+    };
     let emb = build_embedder_readonly(&cfg);
     let age = store.backup_age_days(now_ms());
     let tool_ledger: Vec<JsonValue> = collect_tool_ledger()
         .into_iter()
         .map(|e| e.to_json())
         .collect();
-    let initialized = home.join("mnema.toml").exists();
-    let state = if initialized { "ready" } else { "missing" };
+    let initialized = mnema_store_exists_on_disk(home);
+    let health = compute_store_health(home, &store.snapshot);
     let mem_count = store.snapshot.memories.len();
-    let summary = if initialized {
-        format!(
+    let summary = match health {
+        HealthState::Unindexed => format!(
+            "no store yet at {}; first write or `mnema init` creates it",
+            home.display()
+        ),
+        HealthState::ReadyEmpty => format!(
+            "0 live memories in {} (embedder={}, strategy={})",
+            home.display(),
+            emb.identity(),
+            cfg.default_strategy.as_str()
+        ),
+        HealthState::Ready | HealthState::Indexing | HealthState::Error => format!(
             "{mem_count} memories in {} (embedder={}, strategy={})",
             home.display(),
             emb.identity(),
             cfg.default_strategy.as_str()
-        )
-    } else {
-        format!(
-            "no store yet at {}; first write or `mnema init` creates it",
-            home.display()
-        )
+        ),
     };
 
-    let val = JsonValue::object(vec![
-        ("ready", JsonValue::Bool(true)),
-        ("state", JsonValue::Str(state.to_string())),
-        ("summary", JsonValue::Str(summary)),
-        ("fix", JsonValue::Null),
-        (
-            "version",
-            JsonValue::Str(env!("CARGO_PKG_VERSION").to_string()),
-        ),
-        ("schema_version", JsonValue::Int(i64::from(SCHEMA_VERSION))),
-        ("home_dir", JsonValue::Str(home.display().to_string())),
-        ("store_id", JsonValue::Str(store.snapshot.store_id.clone())),
-        ("identity_hash", JsonValue::Str(store.store_identity_hash())),
-        (
-            "default_strategy",
-            JsonValue::Str(cfg.default_strategy.as_str().to_string()),
-        ),
-        ("embedder", JsonValue::Str(emb.identity().to_string())),
-        ("embedder_dims", JsonValue::Int(emb.dims() as i64)),
-        (
-            "backup_age_days",
-            match age {
-                Some(d) => JsonValue::Int(d as i64),
-                None => JsonValue::Null,
-            },
-        ),
-        ("tool_ledger", JsonValue::Array(tool_ledger)),
-    ]);
-    Ok(format!("{}\n", val.to_json_string()))
+    let mut env = ReadyEnvelope::new("mnema", env!("CARGO_PKG_VERSION"), health, summary);
+    if !initialized {
+        env = env.with_fix("Run `mnema init` or write a first memory with `mnema remember`.");
+    }
+    let mut val = env.to_json();
+    val.set_key("schema_version", JsonValue::Int(i64::from(SCHEMA_VERSION)));
+    val.set_key("home_dir", JsonValue::Str(home.display().to_string()));
+    val.set_key("store_id", JsonValue::Str(store.snapshot.store_id.clone()));
+    val.set_key("identity_hash", JsonValue::Str(store.store_identity_hash()));
+    val.set_key(
+        "default_strategy",
+        JsonValue::Str(cfg.default_strategy.as_str().to_string()),
+    );
+    val.set_key("embedder", JsonValue::Str(emb.identity().to_string()));
+    val.set_key("embedder_dims", JsonValue::Int(emb.dims() as i64));
+    val.set_key(
+        "backup_age_days",
+        match age {
+            Some(d) => JsonValue::Int(d as i64),
+            None => JsonValue::Null,
+        },
+    );
+    val.set_key("tool_ledger", JsonValue::Array(tool_ledger));
+    if let Some(root) = project_root {
+        val.set_key("project_root", JsonValue::Str(root.display().to_string()));
+    }
+    (0, format!("{}\n", val.to_json_string()), String::new())
 }
 
 fn cmd_view(home: &Path, args: &[String]) -> Result<String, (i32, String)> {
@@ -2098,36 +2685,32 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, (i32
     Ok(val.clone())
 }
 
-fn usage_text() -> &'static str {
-    "mnema -- zero-dependency bitemporal memory CLI (keyword and fuzzy-word recall)\n\n\
-     USAGE:\n  \
-       mnema [--home <dir>] [--project-config <toml>] <subcommand> [options]\n\n\
-     SUBCOMMANDS:\n  \
-       init               Initialize MNEMA_HOME with verbatim fail-closed mnema.toml\n  \
-       remember           Store a new memory with optional atomic links\n  \
-       recall             Keyword, vector, hybrid, fusion, and gated-fuzzy recall (reads sibling stores live)\n  \
-       search             BM25 keyword search over memories and sibling stores\n  \
-       link               Create memory, document, or Atlas graph edges\n  \
-       related            BFS neighborhood walk across memory/doc/graph edges\n  \
-       forget             Deprecate memory (with optional permanent NFKC tombstone)\n  \
-       supersede          Atomically supersede an older memory with a newer one\n  \
-       contradictions     List or undo contradiction edges\n  \
-       conflicts          Read-only same-room conflict candidate cosine scan\n  \
-       room               Manage rooms, segments, summaries, and consolidation\n  \
-       doc                Manage hierarchical documents and Obsidian export\n  \
-       skill              Manage personal skills, drafts, approval, and revert\n  \
-       capture            Manage quarantined raw capture queue\n  \
-       dream              Run or resume the sliced 7-phase Dream Cycle (--min-age-days N)\n  \
-       tandem-sync        Read-only sync of Mem-Harness sibling stores\n  \
-       export --full      Export full store to NDJSON\n  \
-       import --full      Import full store from NDJSON\n  \
-       backup             Write NDJSON backup and update last_backup_at_ms\n  \
-       doctor             Verify config, WAL, vector .keys, backup age, tool_ledger\n  \
-       ready --json       Emit JSON readiness report\n  \
-       serve              Run warm HTTP daemon (mnema-serve)\n  \
-       view               Run strictly read-only localhost web viewer\n  \
-       mcp                Run MCP JSON-RPC 2.0 server over stdio (mnema-mcp)\n  \
-       connect            Emit MCP client configuration snippet\n  \
-       version            Show version and schema version\n  \
-       help               Show this help message"
+fn collect_positionals(args: &[String], cmd: &str) -> Result<Vec<String>, (i32, String)> {
+    let mut pos = Vec::new();
+    let mut after_dd = false;
+    for arg in args {
+        if after_dd {
+            pos.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_dd = true,
+            "--json" => {}
+            other if other.starts_with("--") => {
+                return Err((2, format!("unknown {cmd} flag '{other}'")));
+            }
+            other => pos.push(other.to_string()),
+        }
+    }
+    Ok(pos)
+}
+
+fn reject_flag_only_extras(args: &[String], cmd: &str) -> Result<(), (i32, String)> {
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {}
+            other => return Err((2, format!("unknown {cmd} arg '{other}'"))),
+        }
+    }
+    Ok(())
 }

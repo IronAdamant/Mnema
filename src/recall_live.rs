@@ -353,7 +353,14 @@ fn infer_project_from_store_dir(dir: &Path, expected_name: &str, fallback: &str)
 fn resolve_active_project_root(explicit: Option<&Path>) -> Option<PathBuf> {
     let start = match explicit {
         Some(p) => p.to_path_buf(),
-        None => std::env::current_dir().ok()?,
+        None => {
+            let cwd = std::env::current_dir().ok()?;
+            if crate::velum::root::is_home_dir(&cwd) || crate::velum::root::is_filesystem_root(&cwd)
+            {
+                return None;
+            }
+            cwd
+        }
     };
     if !start.is_dir() {
         return None;
@@ -363,10 +370,15 @@ fn resolve_active_project_root(explicit: Option<&Path>) -> Option<PathBuf> {
         let Some(dir) = cur else {
             break;
         };
+        if explicit.is_none()
+            && (crate::velum::root::is_home_dir(dir) || crate::velum::root::is_filesystem_root(dir))
+        {
+            break;
+        }
         if has_any_sibling_store(dir) {
             return Some(dir.to_path_buf());
         }
-        if dir.join(".git").exists() {
+        if crate::velum::root::has_git_marker(dir) {
             return Some(dir.to_path_buf());
         }
         cur = dir.parent();

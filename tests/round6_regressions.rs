@@ -361,12 +361,13 @@ fn r6_item8_9_10_honest_descriptions_floor_strict_validation_and_lean_output() {
         )
         .unwrap();
     let rem_text = mcp_result_text(&rem_raw);
-    assert!(!rem_text.contains('\n'), "write ack must be compact JSON");
+    let rem_body = strip_stored_data_fence(&rem_text);
+    assert!(!rem_body.contains('\n'), "write ack must be compact JSON");
     assert!(
-        !rem_text.contains("exhausting shared buffers"),
+        !rem_body.contains("exhausting shared buffers"),
         "write ack must not echo full content"
     );
-    let mem_id = JsonValue::parse(&rem_text)
+    let mem_id = JsonValue::parse(rem_body)
         .unwrap()
         .get("id")
         .and_then(JsonValue::as_str)

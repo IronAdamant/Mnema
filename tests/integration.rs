@@ -262,15 +262,9 @@ fn d_e_p1_atomic_links_related_and_p3_conflict_candidates() {
     let cfg = MnemaConfig::load_or_init_home(&home).unwrap();
     let mcp = MnemaMcpServer::open(cfg, Access::ReadWrite).unwrap();
 
-    // Store base memory A in room eng:core.
-    let r1 = mcp
-        .dispatch_line(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"Deploy gateway on port 8080 with TLS enabled","room":"eng:core","tags":["net"]}}}"#,
-        )
-        .unwrap();
-    let r1_json = JsonValue::parse(&r1).unwrap();
-    let id_a = JsonValue::parse(
-        r1_json
+    let unwrap_mcp_json = |resp: &str| -> JsonValue {
+        let raw = JsonValue::parse(resp)
+            .unwrap()
             .get("result")
             .unwrap()
             .get("content")
@@ -280,14 +274,27 @@ fn d_e_p1_atomic_links_related_and_p3_conflict_candidates() {
             .get("text")
             .unwrap()
             .as_str()
-            .unwrap(),
-    )
-    .unwrap()
-    .get("id")
-    .unwrap()
-    .as_str()
-    .unwrap()
-    .to_string();
+            .unwrap()
+            .to_string();
+        let inner = raw
+            .strip_prefix("<stored-data>\n")
+            .and_then(|s| s.strip_suffix("\n</stored-data>"))
+            .unwrap_or(&raw);
+        JsonValue::parse(inner).unwrap()
+    };
+
+    // Store base memory A in room eng:core.
+    let r1 = mcp
+        .dispatch_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"Deploy gateway on port 8080 with TLS enabled","room":"eng:core","tags":["net"]}}}"#,
+        )
+        .unwrap();
+    let id_a = unwrap_mcp_json(&r1)
+        .get("id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Store memory B with atomic P1 link to A (using unique prefix!).
     let prefix_a = &id_a[..12];
@@ -295,26 +302,12 @@ fn d_e_p1_atomic_links_related_and_p3_conflict_candidates() {
         r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"mnema_remember","arguments":{{"content":"Deploy gateway on port 8080 with TLS disabled for local dev","room":"eng:core","tags":["net"],"links":[{{"target":"{prefix_a}","edge_type":"refines"}}]}} }}}}"#
     );
     let r2 = mcp.dispatch_line(&req_b).unwrap();
-    let id_b = JsonValue::parse(
-        JsonValue::parse(&r2)
-            .unwrap()
-            .get("result")
-            .unwrap()
-            .get("content")
-            .unwrap()
-            .as_array()
-            .unwrap()[0]
-            .get("text")
-            .unwrap()
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
-    .get("id")
-    .unwrap()
-    .as_str()
-    .unwrap()
-    .to_string();
+    let id_b = unwrap_mcp_json(&r2)
+        .get("id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Store memory C and link explicitly via `mnema_link`.
     let r3 = mcp
@@ -322,26 +315,12 @@ fn d_e_p1_atomic_links_related_and_p3_conflict_candidates() {
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mnema_remember","arguments":{"content":"Gateway TLS certificates rotate every 30 days","room":"eng:core"}}}"#,
         )
         .unwrap();
-    let id_c = JsonValue::parse(
-        JsonValue::parse(&r3)
-            .unwrap()
-            .get("result")
-            .unwrap()
-            .get("content")
-            .unwrap()
-            .as_array()
-            .unwrap()[0]
-            .get("text")
-            .unwrap()
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
-    .get("id")
-    .unwrap()
-    .as_str()
-    .unwrap()
-    .to_string();
+    let id_c = unwrap_mcp_json(&r3)
+        .get("id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let link_req = format!(
         r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"mnema_link","arguments":{{"source":"{id_c}","target":"{id_b}","edge_type":"supports"}}}}}}"#
@@ -455,7 +434,7 @@ fn f_g_p2_skill_propose_admin_gate_and_p4_capture_quarantine() {
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"mnema_capture","arguments":{"action":"process","max_items":10}}}"#,
         )
         .unwrap();
-    let proc_text = JsonValue::parse(&proc_resp)
+    let proc_raw = JsonValue::parse(&proc_resp)
         .unwrap()
         .get("result")
         .unwrap()
@@ -468,7 +447,11 @@ fn f_g_p2_skill_propose_admin_gate_and_p4_capture_quarantine() {
         .as_str()
         .unwrap()
         .to_string();
-    let proc_json = JsonValue::parse(&proc_text).unwrap();
+    let proc_text = proc_raw
+        .strip_prefix("<stored-data>\n")
+        .and_then(|s| s.strip_suffix("\n</stored-data>"))
+        .unwrap_or(&proc_raw);
+    let proc_json = JsonValue::parse(proc_text).unwrap();
     assert_eq!(
         proc_json.get("staging_room").and_then(JsonValue::as_str),
         Some("capture:inbox")
@@ -538,8 +521,8 @@ fn h_patch8_dynamic_tools_list_and_mcp_policies() {
         .unwrap();
     assert_eq!(
         tools.len(),
-        38,
-        "expected 38 primary Mnema tools with aliases off by default"
+        39,
+        "expected 39 primary Mnema tools with aliases off by default"
     );
 
     let recall_tool = tools
@@ -593,7 +576,7 @@ fn h_patch8_dynamic_tools_list_and_mcp_policies() {
         .as_array()
         .unwrap()
         .len();
-    assert_eq!(alias_tools, 42);
+    assert_eq!(alias_tools, 43);
 
     // resources/list returns all 4 resources.
     let res_raw = mcp_rw

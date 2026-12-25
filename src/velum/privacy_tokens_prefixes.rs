@@ -3,22 +3,27 @@
 
 use super::privacy::{tick, Span};
 use super::privacy_tokens_helpers::{
-    contains_ascii_case_insensitive, is_aws_base32, is_left_boundary, is_left_boundary_no_dash,
+    contains_ascii_case_insensitive, is_aws_key_char, is_left_boundary, is_left_boundary_no_dash,
     is_left_boundary_no_dot, is_repeated_char, is_right_ident_boundary, is_token_alnum,
     is_token_alnum_dash, is_token_alnum_under, is_token_b64url, scan_while,
 };
 
-// Rule 1: AWS Access Key ID (AKIA/ASIA/ABIA/ACCA + 16 [A-Z2-7])
+const AWS_KEY_PREFIXES: &[&[u8; 4]] = &[
+    b"AKIA", b"ASIA", b"ABIA", b"ACCA", b"AGPA", b"AIDA", b"AIPA", b"ANPA", b"ANVA", b"APKA",
+    b"AROA", b"ASCA",
+];
+
+// Rule 1: AWS Access Key / IAM Unique ID (AKIA/ASIA/ABIA/ACCA/AGPA/AIDA/AIPA/ANPA/ANVA/APKA/AROA/ASCA + 16 [A-Z0-9])
 pub(super) fn match_aws_key(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)> {
     if !is_left_boundary(bytes, i) || i + 20 > limit {
         return None;
     }
     let pfx = &bytes[i..i + 4];
-    if pfx != b"AKIA" && pfx != b"ASIA" && pfx != b"ABIA" && pfx != b"ACCA" {
+    if !AWS_KEY_PREFIXES.iter().any(|p| p.as_slice() == pfx) {
         return None;
     }
     let rest = &bytes[i + 4..i + 20];
-    if !rest.iter().all(|&b| is_aws_base32(b)) {
+    if !rest.iter().all(|&b| is_aws_key_char(b)) {
         return None;
     }
     let end = i + 20;
@@ -167,7 +172,9 @@ pub(super) fn match_anthropic_key(bytes: &[u8], i: usize, limit: usize) -> Optio
     ))
 }
 
-// Rule 6: OpenAI keys (sk-proj-, sk-svcacct-, sk- + >=20 alnum)
+// Rule 6: OpenAI keys (sk-proj-, sk-svcacct-, sk-admin-, sk-None-, sk- + >=20 alnum)
+const OPENAI_SUBPREFIXES: &[&[u8]] = &[b"sk-proj-", b"sk-svcacct-", b"sk-admin-", b"sk-None-"];
+
 pub(super) fn match_openai_key(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)> {
     if !is_left_boundary_no_dash(bytes, i) {
         return None;
@@ -176,35 +183,22 @@ pub(super) fn match_openai_key(bytes: &[u8], i: usize, limit: usize) -> Option<(
     if s.starts_with(b"sk-ant-") {
         return None;
     }
-    if s.starts_with(b"sk-proj-") {
-        let end = scan_while(bytes, i + 8, limit, is_token_b64url);
-        let body = &bytes[i + 8..end];
-        if body.len() >= 20 && !is_repeated_char(body) {
-            return Some((
-                Span {
-                    start: i,
+    for &pfx in OPENAI_SUBPREFIXES {
+        if s.starts_with(pfx) {
+            let end = scan_while(bytes, i + pfx.len(), limit, is_token_b64url);
+            let body = &bytes[i + pfx.len()..end];
+            if body.len() >= 20 && !is_repeated_char(body) {
+                return Some((
+                    Span {
+                        start: i,
+                        end,
+                        rule: "openai_key",
+                    },
                     end,
-                    rule: "openai_key",
-                },
-                end,
-            ));
+                ));
+            }
+            return None;
         }
-        return None;
-    }
-    if s.starts_with(b"sk-svcacct-") {
-        let end = scan_while(bytes, i + 11, limit, is_token_b64url);
-        let body = &bytes[i + 11..end];
-        if body.len() >= 20 && !is_repeated_char(body) {
-            return Some((
-                Span {
-                    start: i,
-                    end,
-                    rule: "openai_key",
-                },
-                end,
-            ));
-        }
-        return None;
     }
     if s.starts_with(b"sk-") {
         let end = scan_while(bytes, i + 3, limit, is_token_alnum);

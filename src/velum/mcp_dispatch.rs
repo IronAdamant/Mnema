@@ -5,7 +5,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use super::fence::fence_stored_data;
 use super::json::JsonValue;
-use super::mcp::{Access, ErrorClass, McpHandler, MAX_LINE_BYTES, SUPPORTED_PROTOCOL_VERSIONS};
+use super::mcp::{
+    extract_oversized_id, Access, ErrorClass, McpHandler, MAX_LINE_BYTES,
+    OVERSIZED_ID_PREFIX_BYTES, SUPPORTED_PROTOCOL_VERSIONS,
+};
 
 fn jsonrpc_result(id: JsonValue, result: JsonValue) -> String {
     JsonValue::object(vec![
@@ -38,8 +41,10 @@ fn jsonrpc_error(id: JsonValue, code: i64, message: &str) -> String {
 /// into JSON-RPC `-32603` internal errors.
 pub fn handle_jsonrpc_line(handler: &dyn McpHandler, access: Access, line: &str) -> Option<String> {
     if line.len() > MAX_LINE_BYTES {
+        let prefix_len = line.len().min(OVERSIZED_ID_PREFIX_BYTES);
+        let id = extract_oversized_id(&line.as_bytes()[..prefix_len]).unwrap_or(JsonValue::Null);
         return Some(jsonrpc_error(
-            JsonValue::Null,
+            id,
             -32600,
             "request exceeds maximum line size",
         ));
@@ -413,8 +418,17 @@ fn handle_prompts_get(
 enum BoundedLine {
     Eof,
     Line(String),
-    TooLong,
+    TooLong(Vec<u8>),
     InvalidUtf8,
+}
+
+fn retain_oversized_prefix(buf: &mut Vec<u8>, extra: &[u8]) {
+    if buf.len() >= OVERSIZED_ID_PREFIX_BYTES {
+        buf.truncate(OVERSIZED_ID_PREFIX_BYTES);
+    } else {
+        let need = OVERSIZED_ID_PREFIX_BYTES - buf.len();
+        buf.extend_from_slice(&extra[..extra.len().min(need)]);
+    }
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
@@ -434,6 +448,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             if !overflowed {
                 if buf.len() + nl_pos > max_bytes {
                     overflowed = true;
+                    retain_oversized_prefix(&mut buf, &available[..nl_pos]);
                 } else {
                     buf.extend_from_slice(&available[..nl_pos]);
                 }
@@ -445,7 +460,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             if !overflowed {
                 if buf.len() + take > max_bytes {
                     overflowed = true;
-                    buf.clear();
+                    retain_oversized_prefix(&mut buf, available);
                 } else {
                     buf.extend_from_slice(available);
                 }
@@ -455,7 +470,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     }
 
     if overflowed {
-        return Ok(BoundedLine::TooLong);
+        return Ok(BoundedLine::TooLong(buf));
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
@@ -477,9 +492,9 @@ pub fn serve_io<R: BufRead, W: Write>(
     loop {
         match read_bounded_line(reader, MAX_LINE_BYTES)? {
             BoundedLine::Eof => break,
-            BoundedLine::TooLong => {
-                let err =
-                    jsonrpc_error(JsonValue::Null, -32600, "request exceeds maximum line size");
+            BoundedLine::TooLong(prefix) => {
+                let id = extract_oversized_id(&prefix).unwrap_or(JsonValue::Null);
+                let err = jsonrpc_error(id, -32600, "request exceeds maximum line size");
                 writeln!(writer, "{err}")?;
                 writer.flush()?;
             }

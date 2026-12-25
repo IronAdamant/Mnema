@@ -24,6 +24,7 @@ use crate::fuzzy::{
 use crate::recall_live::{
     detect_available_project_stores, LiveTandemCache, DEFAULT_LIVE_SCAN_BUDGET,
 };
+use crate::synonyms::{normalize_phrase as normalize_syn_phrase, SynonymConfig, SynonymExpander};
 use crate::transformer::truncate_utf8_chars;
 use crate::types::{
     now_ms, DocumentRecord, FederatedRef, MemoryRecord, RecallHit, RecallQuery, RecallStrategy,
@@ -402,6 +403,8 @@ pub struct SearchEngine {
     pub embedder: Arc<dyn Embedder>,
     cache: RecallCache,
     indexed_fingerprint: String,
+    synonyms_fingerprint: String,
+    synonym_expander: SynonymExpander,
     exact_vecs: HashMap<String, Vec<f32>>,
     live_cache: LiveTandemCache,
 }
@@ -417,6 +420,8 @@ impl SearchEngine {
             embedder,
             cache: RecallCache::new(RECALL_CACHE_CAP),
             indexed_fingerprint: String::new(),
+            synonyms_fingerprint: String::new(),
+            synonym_expander: SynonymExpander::from_config(&SynonymConfig::default()),
             exact_vecs: HashMap::new(),
             live_cache: LiveTandemCache::new(),
         }
@@ -575,6 +580,15 @@ impl SearchEngine {
         }
     }
 
+    fn ensure_synonyms_synced(&mut self, store: &StoreSnapshot, syn_cfg: &SynonymConfig) {
+        let fp = format!("{}:{}", self.indexed_fingerprint, syn_cfg.fingerprint());
+        if fp != self.synonyms_fingerprint {
+            self.synonym_expander = SynonymExpander::build(syn_cfg, store);
+            self.synonyms_fingerprint = fp;
+            self.cache.clear();
+        }
+    }
+
     /// Execute recall with on-demand read-only live sibling store reading (zero sync step)
     /// and a single-sentence `why_empty` diagnostic whenever no hits are returned.
     pub fn recall_with_live(
@@ -667,6 +681,7 @@ impl SearchEngine {
             };
         }
         self.ensure_synced_with_live(store, live_refs);
+        self.ensure_synonyms_synced(store, &cfg.synonyms);
 
         let strategy = query.strategy.unwrap_or(cfg.default_strategy);
         let effective_floor = if query.strict_floor > 0.0 {
@@ -676,7 +691,7 @@ impl SearchEngine {
         };
         let candidate_window = (query.limit.saturating_mul(4) + 16).max(64);
         let cache_key = build_pre_boost_cache_key(
-            &self.indexed_fingerprint,
+            &self.synonyms_fingerprint,
             query,
             strategy,
             effective_floor,
@@ -1008,7 +1023,65 @@ impl SearchEngine {
             .map(|(idx, &(k, _))| (k, idx + 1))
             .collect();
 
-        // 3. Hybrid RRF ranking (needed for Hybrid & Fusion strategies).
+        // 2b. Conceptual synonym & tag/room co-occurrence expansion (strictly disabled under --strict).
+        let expansion = if !query.strict && !query.query.trim().is_empty() {
+            self.synonym_expander.expand(&query.query)
+        } else {
+            crate::synonyms::QueryExpansion::default()
+        };
+        let mut syn_scores: HashMap<&str, f64> = HashMap::new();
+        if !expansion.is_empty() {
+            for (ns_key, score) in self.bm25.search(&expansion.expanded_query, bm25_pull) {
+                if score > 0.0 {
+                    if let Some((&k_ref, _)) = eligible_map.get_key_value(ns_key.as_str()) {
+                        syn_scores.insert(k_ref, score);
+                    }
+                }
+            }
+            // Boost exact matches on expanded multi-word conceptual phrases (e.g. "palpebral fissure").
+            if !expansion.phrases.is_empty() {
+                for item in &eligible {
+                    let norm_item = normalize_syn_phrase(&item.fuzzy_text);
+                    let phrase_hits = expansion
+                        .phrases
+                        .iter()
+                        .filter(|p| norm_item.contains(p.as_str()))
+                        .count();
+                    if phrase_hits > 0 {
+                        let k = item.ns_key.as_str();
+                        let e = syn_scores.entry(k).or_insert(0.0);
+                        *e = (*e + 2.5 * phrase_hits as f64).max(2.5 * phrase_hits as f64);
+                    }
+                }
+            }
+        }
+        let mut syn_ranked: Vec<(&str, f64)> = syn_scores.iter().map(|(&k, &s)| (k, s)).collect();
+        syn_ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.cmp(b.0))
+        });
+        let syn_rank_map: HashMap<&str, usize> = syn_ranked
+            .iter()
+            .enumerate()
+            .map(|(idx, &(k, _))| (k, idx + 1))
+            .collect();
+
+        // 2c. Direct char-trigram RRF signal for Hybrid strategy (field-weighted BM25 + char trigrams + vector RRF).
+        let mut trigram_rank_map: HashMap<&str, usize> = HashMap::new();
+        if !query.strict && matches!(strategy, RecallStrategy::Hybrid | RecallStrategy::Fusion) {
+            let mut tri_rank = 0usize;
+            for (k, count) in self.trigram.candidates(&query.query, candidate_window * 2) {
+                if count >= 2 {
+                    if let Some((&k_ref, _)) = eligible_map.get_key_value(k.as_str()) {
+                        tri_rank += 1;
+                        trigram_rank_map.insert(k_ref, tri_rank);
+                    }
+                }
+            }
+        }
+
+        // 3. Hybrid RRF ranking (BM25 + char trigrams + vector + conceptual synonyms).
         let mut hyb_scores: HashMap<&str, f64> = HashMap::new();
         for item in &eligible {
             let k = item.ns_key.as_str();
@@ -1020,7 +1093,15 @@ impl SearchEngine {
                 Some(&r) => 1.0 / (RRF_K + r as f64),
                 None => 0.0,
             };
-            let sum = v_rrf + b_rrf;
+            let t_rrf = match trigram_rank_map.get(k) {
+                Some(&r) => 0.5 / (RRF_K + r as f64),
+                None => 0.0,
+            };
+            let s_rrf = match syn_rank_map.get(k) {
+                Some(&r) => 0.85 / (RRF_K + r as f64),
+                None => 0.0,
+            };
+            let sum = v_rrf + b_rrf + t_rrf + s_rrf;
             if sum > 0.0 {
                 hyb_scores.insert(k, sum);
             }
@@ -1101,6 +1182,10 @@ impl SearchEngine {
             let k = item.ns_key.as_str();
             let raw_vec = vec_scores.get(k).copied().unwrap_or(0.0);
             let bm25_s = bm25_score_map.get(k).copied().unwrap_or(0.0);
+            let syn_s = syn_scores.get(k).copied().unwrap_or(0.0);
+            let syn_rrf = syn_rank_map
+                .get(k)
+                .map_or(0.0, |&r| 0.85 / (RRF_K + r as f64));
             let fuzzy_s = fuzzy_score_map.get(k).copied().unwrap_or(0.0);
             let fuzzy_rrf = fuzzy_rank_map
                 .get(k)
@@ -1115,10 +1200,11 @@ impl SearchEngine {
                 } else {
                     let any_term_hit =
                         contains_any_meaningful_term(&item.fuzzy_text, &meaningful_terms);
+                    let syn_hit = syn_s > 0.0;
                     let passes_floor = if is_lexical_embedder {
-                        any_term_hit || fuzzy_s >= 0.55 || raw_vec >= 0.35
+                        any_term_hit || syn_hit || fuzzy_s >= 0.55 || raw_vec >= 0.35
                     } else {
-                        any_term_hit || fuzzy_s >= 0.55 || raw_vec >= 0.25
+                        any_term_hit || syn_hit || fuzzy_s >= 0.55 || raw_vec >= 0.25
                     };
                     if !passes_floor {
                         continue;
@@ -1130,8 +1216,8 @@ impl SearchEngine {
                 RecallStrategy::Vector => {
                     if has_fuzzy_hits {
                         // Fuse in RRF-calibrated space when fuzzy rescue triggers so strong
-                        // semantic hits (>= effective_floor) are never overridden while
-                        // fuzzy typo rescues cleanly beat low-cosine noise.
+                        // primary hits (>= effective_floor) are never overridden while
+                        // fuzzy/synonym rescues cleanly beat low-cosine noise.
                         let vec_part = match vec_rank_map.get(k) {
                             Some(&r) if raw_vec > 0.0 => {
                                 let scaled = raw_vec.clamp(0.0, 1.0) * (1.7 / (RRF_K + r as f64));
@@ -1143,16 +1229,25 @@ impl SearchEngine {
                             }
                             _ => 0.0,
                         };
-                        (vec_part + fuzzy_rrf, "vector", raw_vec >= effective_floor)
+                        (
+                            vec_part + fuzzy_rrf + syn_rrf,
+                            "vector",
+                            raw_vec >= effective_floor,
+                        )
                     } else {
-                        (raw_vec.max(0.0), "vector", raw_vec > 0.0)
+                        // Stay strictly in cosine scale for all items so synonym expansion
+                        // never demotes an item into lower-magnitude RRF space.
+                        let syn_bonus = (syn_rrf * 10.0).min(0.20);
+                        (raw_vec.max(0.0) + syn_bonus, "vector", raw_vec > 0.0)
                     }
                 }
                 RecallStrategy::Bm25 => {
                     let s = if bm25_s > 0.0 {
                         // Scale-normalized fuzzy tie-breaker on BM25 so a 1-edit identifier
                         // rescue isn't drowned by ~0.01 RRF vs unbounded BM25 length variance.
-                        bm25_s * (1.0 + 0.75 * fuzzy_s) + fuzzy_rrf
+                        bm25_s * (1.0 + 0.75 * fuzzy_s) + fuzzy_rrf + syn_rrf
+                    } else if syn_s > 0.0 {
+                        syn_s * 0.65 + syn_rrf + fuzzy_rrf
                     } else {
                         fuzzy_rrf
                     };
@@ -1181,7 +1276,9 @@ impl SearchEngine {
                 continue;
             }
 
-            let match_mode = if fuzzy_s > 0.0 && !had_primary_hit {
+            let match_mode = if !had_primary_hit && syn_s > 0.0 && fuzzy_s == 0.0 {
+                "synonym".to_string()
+            } else if fuzzy_s > 0.0 && !had_primary_hit {
                 "fuzzy".to_string()
             } else {
                 primary_mode.to_string()

@@ -9,7 +9,7 @@ use crate::config::MnemaConfig;
 use crate::embedder::Embedder;
 use crate::memory::{
     deprecate_target_preserving_valid_until, is_tombstoned_content, push_timeline_event,
-    MemoryError,
+    redact_field, MemoryError,
 };
 use crate::rooms::ensure_room_exists;
 use crate::store::MnemaStore;
@@ -18,7 +18,7 @@ use crate::types::{
 };
 use crate::velum::crypto::{sha256_hex, uuid_v7};
 use crate::velum::json::JsonValue;
-use crate::velum::privacy::redact;
+use crate::velum::privacy::PrivacyMode;
 
 /// Maximum character count preserved for tool-role observation payloads.
 pub const MAX_TOOL_CONTENT_CHARS: usize = 2000;
@@ -121,25 +121,20 @@ pub fn enqueue_observation(
         .filter(|o| !o.processed)
         .count();
 
-    // Enforce 2000-char cap for tool role outputs (UTF-8 char-boundary safe).
-    let bounded = if role_clean.to_ascii_lowercase().contains("tool") {
-        truncate_chars(content, MAX_TOOL_CONTENT_CHARS)
+    // Privacy scan ALL fields BEFORE truncation so boundary-spanning secrets are caught.
+    let clean_sid = redact_field(sid, cfg.privacy_mode, "session_id")?;
+    let clean_role = redact_field(role_clean, cfg.privacy_mode, "role")?;
+    let redacted_full = redact_field(content, cfg.privacy_mode, "captured observation")?;
+
+    // Enforce 2000-char cap for tool role outputs AFTER redaction (UTF-8 char-boundary safe).
+    let clean_content = if clean_role.to_ascii_lowercase().contains("tool") {
+        truncate_chars(&redacted_full, MAX_TOOL_CONTENT_CHARS)
     } else {
-        content.to_string()
+        redacted_full
     };
 
-    // Privacy scan before hashing/queuing.
-    let red = redact(&bounded, cfg.privacy_mode)
-        .map_err(|e| MemoryError::PolicyDenied(format!("privacy scan failed: {e}")))?;
-    if red.rejected {
-        return Err(MemoryError::PolicyDenied(
-            "privacy_strict_rejected: secrets detected in captured observation".into(),
-        ));
-    }
-    let clean_content = red.text;
-
     // Deterministic SHA-256 `(session_id, role, content)` dedup key.
-    let dedup_input = format!("{sid}\0{role_clean}\0{clean_content}");
+    let dedup_input = format!("{clean_sid}\0{clean_role}\0{clean_content}");
     let content_hash = sha256_hex(dedup_input.as_bytes());
 
     if let Some(existing) = store
@@ -159,8 +154,8 @@ pub fn enqueue_observation(
 
     let obs = ObservationRecord {
         id: uuid_v7(),
-        session_id: sid.to_string(),
-        role: role_clean.to_string(),
+        session_id: clean_sid,
+        role: clean_role,
         content: clean_content,
         content_hash,
         created_at_ms: now_ms(),
@@ -524,6 +519,16 @@ pub fn withdraw_batch(
     batch_id: &str,
     actor: Option<&str>,
 ) -> Result<usize, MemoryError> {
+    withdraw_batch_with_privacy(store, batch_id, actor, PrivacyMode::Redact)
+}
+
+/// Privacy-aware [`withdraw_batch`] that scans `actor` under `privacy_mode`.
+pub fn withdraw_batch_with_privacy(
+    store: &mut MnemaStore,
+    batch_id: &str,
+    actor: Option<&str>,
+    privacy_mode: PrivacyMode,
+) -> Result<usize, MemoryError> {
     if store.readonly {
         return Err(MemoryError::Storage("store is opened read-only".into()));
     }
@@ -531,6 +536,7 @@ pub fn withdraw_batch(
     if bid.is_empty() {
         return Err(MemoryError::InvalidInput("batch_id cannot be empty".into()));
     }
+    let actor_clean = redact_field(actor.unwrap_or("admin"), privacy_mode, "actor")?;
 
     let batch_tag = format!("batch:{bid}");
     let target_ids: Vec<String> = store
@@ -550,7 +556,7 @@ pub fn withdraw_batch(
     }
 
     let now = now_ms();
-    let actor_str = actor.unwrap_or("admin");
+    let actor_str = actor_clean.as_str();
     let backup = store.snapshot.clone();
 
     for id in &target_ids {

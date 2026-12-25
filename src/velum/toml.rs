@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
+pub(super) const MAX_NESTING_DEPTH: usize = 128;
+
 pub(super) enum BuildValue {
     Scalar(TomlValue),
     Array(Vec<BuildValue>),
@@ -69,9 +71,13 @@ pub(super) fn insert_nested_inline(
     entries: &mut BuildTable,
     keys: &[String],
     val: BuildValue,
+    depth: usize,
     line: usize,
     probes: &mut usize,
 ) -> Result<(), TomlError> {
+    if depth.saturating_add(keys.len()) > MAX_NESTING_DEPTH {
+        return Err(TomlError::new("maximum nesting depth exceeded", line));
+    }
     let mut cur = entries;
     let last_i = keys.len() - 1;
     for (i, seg) in keys.iter().enumerate() {

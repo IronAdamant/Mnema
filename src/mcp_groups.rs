@@ -11,9 +11,12 @@
 
 use std::collections::BTreeSet;
 
-/// Primary tool groups (38 tools) plus the off-by-default `aliases` group (4 tools).
+/// Primary tool groups (39 tools) plus the off-by-default `aliases` group (4 tools).
 pub const GROUPS: &[(&str, &[&str])] = &[
-    ("core", &["recall", "remember", "list", "get", "stats"]),
+    (
+        "core",
+        &["recall", "recall_sync", "remember", "list", "get", "stats"],
+    ),
     (
         "edit",
         &[
@@ -316,10 +319,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_surface_has_38_primary_tools_and_aliases_off() {
+    fn default_surface_has_39_primary_tools_and_aliases_off() {
         let s = ToolSurface::default();
-        assert_eq!(s.enabled_count(), 38);
+        assert_eq!(s.enabled_count(), 39);
         assert!(s.is_enabled("mnema_recall"));
+        assert!(s.is_enabled("mnema_recall_sync"));
         assert!(s.is_enabled("mnema_list"));
         assert!(!s.is_enabled("mnema_search"));
         assert!(!s.is_enabled("mnema_room_recall"));
@@ -334,13 +338,14 @@ mod tests {
     fn tools_and_disable_env_filtering_and_errors() {
         // Core only
         let s = ToolSurface::parse(Some("core"), None).unwrap();
-        assert_eq!(s.enabled_count(), 5);
+        assert_eq!(s.enabled_count(), 6);
         assert!(s.is_enabled("mnema_recall"));
+        assert!(s.is_enabled("mnema_recall_sync"));
         assert!(!s.is_enabled("mnema_dream"));
 
         // Opt-in aliases
         let s = ToolSurface::parse(Some("all,aliases"), None).unwrap();
-        assert_eq!(s.enabled_count(), 42);
+        assert_eq!(s.enabled_count(), 43);
         assert!(s.is_enabled("mnema_search"));
         assert!(s.is_enabled("mnema_room_recall"));
 

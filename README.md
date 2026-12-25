@@ -35,22 +35,22 @@ Mnema (`v0.1.1`, Schema v1) is a clean-room, zero-dependency, pure-`std` Rust bi
 
 - **Zero external dependencies:** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are all empty; `Cargo.lock` contains strictly `1` package (`mnema`).
 - **Memory-safe & portable:** `#![forbid(unsafe_code)]` across all four crate roots (`lib.rs`, `main.rs`, `mnema_mcp.rs`, `mnema_serve.rs`); Rust `1.83` (`edition = "2021"`). MIT licence.
-- **Verified Velum core:** Embeds `Velum/src/velum_core/` verbatim (32 files) at `src/velum/` and verifies its SHA-256 stamp (`352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8`) in `tests/velum_copy.rs`.
+- **Verified Velum core:** Embeds `Velum/src/velum_core/` verbatim (38 files, v0.3.6) at `src/velum/` and verifies its SHA-256 stamp (`b69971e0c5502ac9048d9025aab92a94e30da5690e5231939d9045734ce78e6d`) in `tests/velum_copy.rs`.
 - **Crash-safe ACID storage (`src/store.rs`):** Length-prefixed CRC32C write-ahead log (`state.wal`) with `sync_data`, torn trailing frame recovery, atomic `b"MNEM"` + CRC32C snapshot compaction (`state.snap` at 256 frames / 4 MiB), `create_new` PID lockfile (`store.lock`) with stale-PID rename handoff, and strict zero-write `open_readonly` mode.
 
 ### Architecture, Formats & Algorithms
 
 - **Fail-closed configuration (`src/config.rs`):** Global `mnema.toml` MUST explicitly declare `[write]` (`auto_link`, `dedup`, `content_edges`), `[import]` (`dedup_content`), and `[recall_boost]` (`salience`, `recency`) or loading fails closed. Verbatim defaults keep all silent write mutations `false` and recall boosts `0.0/0.0`. Project-local TOML overrides pass through `velum::toml::strip_untrusted_project_keys` (stripping all 16 security-sensitive keys) before deep-merge.
-- **3-tier offline embedder cascade (`src/embedder.rs`, `src/transformer.rs`):**
-  1. Built-in `LexicalHashEmbedder` (`lexical-hash-v1-256`, 256-dim hashed bag-of-words + character trigrams, zero model files required; default tier for keyword and fuzzy-word recall).
+- **Offline embedder cascade + opt-in HTTP provider (`src/embedder.rs`, `src/embedder_http.rs`, `src/transformer.rs`):**
+  1. Built-in `LexicalHashEmbedder` (`lexical-hash-v1-256`, 256-dim hashed bag-of-words + character trigrams, zero model files required; default tier for offline hybrid recall).
   2. Optional local `Model2VecEmbedder` (`.mvec` static token tables, if supplied on disk).
   3. Optional local pure-`std` `QuantizedTransformer` loading `.mllm` (`b"MLLM"` + SHA-256 footer) MiniLM (`Q8_0`) or Gemma (`Q4_0`) files, if supplied on disk.
-  - Zero network or remote model calls (no `curl`, OpenAI, or HTTP Ollama embedders).
+  4. Strictly opt-in pure-`std` `HttpEmbedder` (`[embedder] enabled = true` / `tier = "http"`, global `mnema.toml` only) calling `/v1/embeddings` or `/api/embed` over loopback or explicit operator `allowed_hosts` with `velum::ssrf` DNS-pinning; completely offline/disabled by default.
   - Wrapped in `DimensionCheckEmbedder`, persistent CRC32C `CachedEmbedder` (`embed_cache.wal`), and `FallbackEmbedder` (never caches fallback vectors under primary keys).
-- **Vector & lexical retrieval (`src/vec_index.rs`, `src/fuzzy.rs`, `src/search.rs`, `src/recall_live.rs`):**
+- **Vector, lexical, conceptual synonym & 3-query recall (`src/vec_index.rs`, `src/fuzzy.rs`, `src/synonyms.rs`, `src/search.rs`, `src/recall_live.rs`, `src/recall_sync.rs`):**
   - `QVecIndex` (L2-normalised `i8` quantised vectors with 8-wide unrolled dot product and tombstone auto-compaction) with automatic promotion to deterministic `HnswIndex` (`M=16`, `M0=32`, `ef_construction=200`, SplitMix64 levels, exact `f32` rerank) at `hnsw_threshold` (`25000`), backed by `#mnema-keys\t<sha256>\t<rows>` sidecar persistence verified and rebuilt on writable load (`vectors.keys`).
-  - Field-weighted `Bm25Index` (title/room `2.0`, tags `1.5`, content `1.0`, CJK bigrams, phrase bonus) + gated fuzzy rescue (`TrigramIndex` with 10% selectivity guard at corpus `>= 30`, true `damerau_levenshtein`, monotonic `jaro_winkler`, 128-perm Mersenne-prime `MinHashLsh`).
-  - Four strategies: `vector` (default), `fusion`, `hybrid`, `bm25`; 256-entry pre-boost LRU `RecallCache`; stopword-aware relevance floor so unrelated queries return empty with a one-sentence `why_empty`; bitemporal `--at` & `--valid-at` (epoch ms or ISO-8601 UTC dates); exact-word `--strict`; min-max MMR `--diverse`; `--pack` budget; side-effect-free `--explain` and `--enrich`; on-demand read-only live sibling store reading with zero prior sync step.
+  - Field-weighted `Bm25Index` (title/room `2.0`, tags `1.5`, content `1.0`, CJK bigrams, phrase bonus) + char-trigram RRF + conceptual synonym/alias & live tag/room co-occurrence query expansion (`src/synonyms.rs`, built-in + user `[synonyms]` / `synonyms.toml`) + gated fuzzy rescue (`TrigramIndex` with 10% selectivity guard at corpus `>= 30`, true `damerau_levenshtein`, monotonic `jaro_winkler`, 128-perm Mersenne-prime `MinHashLsh`).
+  - Four strategies: `hybrid` (default for Tier 0: field-weighted BM25 + char trigrams + vector RRF + synonyms), `vector`, `fusion`, `bm25`; 256-entry pre-boost LRU `RecallCache`; stopword-aware relevance floor so unrelated queries return empty with a one-sentence `why_empty`; bitemporal `--at` & `--valid-at` (epoch ms or ISO-8601 UTC dates); exact-word `--strict`; min-max MMR `--diverse`; `--pack` budget; side-effect-free `--explain` and `--enrich`; on-demand read-only live sibling store reading with zero prior sync step; presence-gated 3-query deduplicated `mnema recall-sync` (`mnema_recall_sync`) enforcing a `>= 2` non-ID term floor, inactive filtering, workspace scoping, and zero DB auto-creation on read probes.
 - **Production safety features (`src/memory.rs`, `src/rooms.rs`, `src/dream.rs`, `src/docs.rs`, `src/skills.rs`, `src/capture.rs`):**
   - **Atomic links:** `links: [{target, edge_type}]` validated pre-commit (prefix resolution, self-loop refusal, `caller_valid_until_set` preservation) in a single WAL transaction.
   - **Skill lifecycle:** `SKILL.md` frontmatter linting, deterministic SHA-256 `package_hash`, isolated `content_type = "skill"` mirroring, draft proposal (`skill_propose`), append-only `skill_ledger`, and admin-gated `approve`/`revert` maintaining a single `is_current` version.
@@ -98,22 +98,29 @@ mnema mcp --read-only
 mnema connect --client claude --read-only
 ```
 
-All 27 CLI subcommands: `init`, `remember`, `recall`, `search`, `link`, `related`, `forget`, `supersede`, `contradictions`, `conflicts`, `room`, `doc`, `skill`, `capture`, `dream`, `tandem-sync`, `export`, `import`, `backup`, `doctor`, `ready`, `serve`, `view`, `mcp`, `connect`, `version`, `help`.
+All 28 CLI subcommands: `init`, `remember`, `recall`, `recall-sync`, `search`, `link`, `related`, `forget`, `supersede`, `contradictions`, `conflicts`, `room`, `doc`, `skill`, `capture`, `dream`, `tandem-sync`, `export`, `import`, `backup`, `doctor`, `ready`, `serve`, `view`, `mcp`, `connect`, `version`, `help`.
+
+### Shared Standalone Conventions
+
+- **Per-call `project_root` & `$HOME` refusal (`src/project_root.rs`):** CLI (`--project-root`, `--allow-home-root`) and MCP (`project_root`, `allow_home_root`) resolve nested directories to the enclosing git root and hard-refuse `$HOME`, filesystem roots, and NTFS ADS unless `allow_home_root: true` is passed.
+- **Compact-by-default (`<= 3 KiB`):** MCP and JSON read responses default to `<= 3072` bytes with `truncated_count` and `verbose_hint`, expanding unclipped with `verbose: true` / `--verbose`.
+- **5-state `health` in `mnema ready --json`:** Reports `UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR` via `velum::health::ReadyEnvelope` with zero auto-creation of store files on read probes.
 
 When `MNEMA_SERVER_URL` is set, the CLI verifies the daemon's `GET /store` `identity_hash` against the local `MNEMA_HOME` before proxying requests.
 
 ### MCP Server (`mnema-mcp`)
 
-Run `mnema-mcp [--home <dir>] [--project-config <toml>] [--read-only]` (or `mnema mcp`; `--home ~/.mnema` expands `~`). Exposes **38 primary tools** across 8 groups (`core`, `edit`, `audit`, `rooms`, `docs`, `skills`, `graph`, `maintenance`) plus **4 off-by-default aliases** (`aliases`: `mnema_search`, `mnema_room_recall`, `mnema_room_search`, `mnema_room_memories` folded into `mnema_recall` and `mnema_list`) and **4 resources** over newline-delimited JSON-RPC 2.0 (`MAX_LINE_BYTES = 4 MiB`), wrapping all read outputs in `<stored-data>` prompt-injection fences.
+Run `mnema-mcp [--home <dir>] [--project-config <toml>] [--read-only]` (or `mnema mcp`; `--home ~/.mnema` expands `~`). Exposes **39 primary tools** across 8 groups (`core`, `edit`, `audit`, `rooms`, `docs`, `skills`, `graph`, `maintenance`) plus **4 off-by-default aliases** (`aliases`: `mnema_search`, `mnema_room_recall`, `mnema_room_search`, `mnema_room_memories` folded into `mnema_recall` and `mnema_list`) and **4 resources** over newline-delimited JSON-RPC 2.0 (`MAX_LINE_BYTES = 4 MiB`), wrapping all read outputs in `<stored-data>` prompt-injection fences.
 
-Control exposed groups with `MNEMA_TOOLS` (allowlist; `core` is always on) and `MNEMA_DISABLE` (denylist; `core` cannot be disabled). An unknown group or tool name exits with code `2` and a single-line error. Responses emit lean compact JSON with per-hit (600 chars) and total (12,000 chars) caps; writes return compact IDs and default to `author_type: "agent"`, `trust_tier: "observed"`.
+Control exposed groups with `MNEMA_TOOLS` (allowlist; `core` is always on) and `MNEMA_DISABLE` (denylist; `core` cannot be disabled). An unknown group or tool name exits with code `2` and a single-line error. Responses emit lean compact JSON bounded to `<= 3072` bytes by default (pass `verbose: true` for full unclipped output); writes return compact IDs and default to `author_type: "agent"`, `trust_tier: "observed"`.
 
-#### Core & Tandem Memory Tools (14 primary; `mnema_search` in off-by-default `aliases`)
+#### Core & Tandem Memory Tools (15 primary; `mnema_search` in off-by-default `aliases`)
 
 | Tool | Access | Purpose | Key Parameters |
 | --- | --- | --- | --- |
-| `mnema_remember` | Write | Store bitemporal memory with optional atomic links (returns compact ID; agent default `agent`/`observed`) | `content`, `room?`, `tags?`, `metadata?`, `memory_type?`, `importance?`, `pinned?`, `author?`, `author_type?`, `source?`, `source_type?`, `trust_tier?`, `valid_from_ms?`, `valid_until_ms?`, `external_ref?`, `links?`, `session_id?` |
-| `mnema_recall` | Read | Multi-source keyword and fuzzy-word recall (reads sibling stores live with zero sync step; `why_empty` on empty) | `query`, `strategy?`, `sources?`, `project?`, `room?`, `tags?`, `limit?`, `fuzzy?`, `strict?`, `strict_floor?`, `at?`, `valid_at?`, `pack?`, `diverse?`, `salience?`, `recency?`, `graph_rerank?`, `exclude_ids?`, `explain?`, `enrich?`, `session_id?` |
+| `mnema_remember` | Write | Store bitemporal memory with optional atomic links (returns compact ID; agent default `agent`/`observed`) | `content`, `room?`, `tags?`, `metadata?`, `memory_type?`, `importance?`, `pinned?`, `author?`, `author_type?`, `source?`, `source_type?`, `trust_tier?`, `valid_from_ms?`, `valid_until_ms?`, `external_ref?`, `links?`, `session_id?`, `project_root?`, `allow_home_root?` |
+| `mnema_recall` | Read | Multi-source hybrid recall with conceptual synonym expansion (reads sibling stores live with zero sync step; `why_empty` on empty) | `query`, `strategy?`, `sources?`, `project?`, `room?`, `tags?`, `limit?`, `fuzzy?`, `strict?`, `strict_floor?`, `at?`, `valid_at?`, `pack?`, `diverse?`, `salience?`, `recency?`, `graph_rerank?`, `exclude_ids?`, `explain?`, `enrich?`, `session_id?`, `project_root?`, `allow_home_root?`, `verbose?` |
+| `mnema_recall_sync` | Read | Presence-gated 3-query deduplicated recall sync (intent + git-diff stems/identifiers + keywords; `>= 2` non-ID term floor; excludes superseded/forgotten/tombstoned; zero DB auto-create) | `workspace?`, `project_root?`, `allow_home_root?`, `text?`, `context?`, `keywords?`, `room?`, `top_k?`, `verbose?` |
 | `mnema_tandem_sync` | Write | Read-only incremental SHA-256 sync of Mem-Harness sibling stores into `federated_refs` | `roots?` |
 | `mnema_list` | Read | List memories filtered by room, tag, deprecation status, and optional room segments | `room?`, `tag?`, `include_deprecated?`, `include_segments?`, `limit?` |
 | `mnema_get` | Read | Fetch a single memory by exact ID or unique prefix | `id` |

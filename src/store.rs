@@ -123,15 +123,18 @@ impl MnemaStore {
         fs::create_dir_all(home_dir)
             .map_err(|e| format!("failed to create store dir '{}': {e}", home_dir.display()))?;
 
-        let lock = acquire_lock_transient_retry(home_dir, role)?;
+        let lock = acquire_lock_for_open(home_dir, role)?;
 
         let snap_path = home_dir.join("state.snap");
         let wal_path = home_dir.join("state.wal");
 
         let (mut snapshot, snap_lsn) = load_snapshot_file(&snap_path)?.unwrap_or_default();
 
-        let (wal_frames, wal_bytes, last_lsn) =
+        let (wal_frames, wal_bytes, last_lsn, corrupt_reason) =
             replay_wal_file(&wal_path, &mut snapshot, snap_lsn, true)?;
+        if let Some(reason) = corrupt_reason {
+            return Err(reason);
+        }
         let committed = snapshot.clone();
         let disk_stamp = dir_disk_stamp(home_dir);
 
@@ -160,8 +163,11 @@ impl MnemaStore {
 
         let (mut snapshot, snap_lsn) = load_snapshot_file(&snap_path)?.unwrap_or_default();
 
-        let (wal_frames, wal_bytes, last_lsn) =
+        let (wal_frames, wal_bytes, last_lsn, corrupt_reason) =
             replay_wal_file(&wal_path, &mut snapshot, snap_lsn, false)?;
+        if let Some(reason) = corrupt_reason {
+            return Err(reason);
+        }
         let committed = snapshot.clone();
         let disk_stamp = dir_disk_stamp(home_dir);
 
@@ -186,8 +192,11 @@ impl MnemaStore {
 
         let (mut snapshot, snap_lsn) = load_snapshot_file(&snap_path)?.unwrap_or_default();
 
-        let (wal_frames, wal_bytes, last_lsn) =
+        let (wal_frames, wal_bytes, last_lsn, corrupt_reason) =
             replay_wal_file(&wal_path, &mut snapshot, snap_lsn, false)?;
+        if let Some(reason) = corrupt_reason {
+            return Err(reason);
+        }
         let committed = snapshot.clone();
         let disk_stamp = dir_disk_stamp(home_dir);
 
@@ -248,8 +257,11 @@ impl MnemaStore {
         for attempt in 0..4 {
             let snap_before = file_stamp(&snap_path);
             let (mut snapshot, snap_lsn) = load_snapshot_file(&snap_path)?.unwrap_or_default();
-            let (wal_frames, wal_bytes, last_lsn) =
+            let (wal_frames, wal_bytes, last_lsn, corrupt_reason) =
                 replay_wal_file(&wal_path, &mut snapshot, snap_lsn, recover_torn)?;
+            if let Some(reason) = corrupt_reason {
+                return Err(reason);
+            }
             let snap_after = file_stamp(&snap_path);
             if snap_after != snap_before && attempt < 3 {
                 continue;
@@ -628,14 +640,22 @@ impl MnemaStore {
     }
 
     /// Strictly read-only verification of `state.snap` and `state.wal` recovery.
-    /// Returns the number of valid committed WAL frames recovered.
+    /// Returns the number of valid committed WAL frames recovered, or an error if
+    /// `state.snap` is corrupt or `state.wal` contains corrupt magic/CRC/UTF-8/JSON
+    /// (or unparseable bytes with zero valid frames). A torn trailing frame after
+    /// one or more valid committed frames (starting with `MWAL` but truncated at EOF)
+    /// is tolerated as a power-loss tail recoverable by `open()`.
     pub fn verify_wal_recovery(home_dir: &Path) -> Result<usize, String> {
         let snap_path = home_dir.join("state.snap");
         let wal_path = home_dir.join("state.wal");
 
         let (mut snapshot, snap_lsn) = load_snapshot_file(&snap_path)?.unwrap_or_default();
 
-        let (valid_frames, _, _) = replay_wal_file(&wal_path, &mut snapshot, snap_lsn, false)?;
+        let (valid_frames, _, _, corrupt_reason) =
+            replay_wal_file(&wal_path, &mut snapshot, snap_lsn, false)?;
+        if let Some(reason) = corrupt_reason {
+            return Err(reason);
+        }
         Ok(valid_frames)
     }
 
@@ -678,6 +698,7 @@ fn is_transient_only_lock_error(err: &str) -> bool {
         || err.contains("os error 33")
 }
 
+#[allow(dead_code)]
 fn acquire_lock_transient_retry(home_dir: &Path, role: &str) -> Result<LockGuard, String> {
     let start = std::time::Instant::now();
     let wait = std::time::Duration::from_millis(500);
@@ -687,6 +708,36 @@ fn acquire_lock_transient_retry(home_dir: &Path, role: &str) -> Result<LockGuard
             Ok(g) => return Ok(g),
             Err(e) => {
                 if !is_transient_only_lock_error(&e) || start.elapsed() >= wait {
+                    return Err(e);
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+/// Bounded lock acquisition for `MnemaStore::open` / CLI commands:
+/// retries short-lived active-PID contention (e.g. concurrent `mnema remember` processes)
+/// up to 5 seconds, while still failing fast when a long-lived `mnema-serve` daemon holds
+/// the lock (or after 350ms when the current process itself already holds the lock).
+fn acquire_lock_for_open(home_dir: &Path, role: &str) -> Result<LockGuard, String> {
+    let start = std::time::Instant::now();
+    let self_pid_marker = format!("PID {}", std::process::id());
+    let mut pause = std::time::Duration::from_millis(4);
+    loop {
+        match acquire_lock_with_role(home_dir, role) {
+            Ok(g) => return Ok(g),
+            Err(e) => {
+                if e.contains("locked by mnema-serve") || !is_retryable_lock_error(&e) {
+                    return Err(e);
+                }
+                let budget = if e.contains(&self_pid_marker) {
+                    std::time::Duration::from_millis(350)
+                } else {
+                    std::time::Duration::from_secs(5)
+                };
+                if start.elapsed() >= budget {
                     return Err(e);
                 }
                 std::thread::sleep(pause);
@@ -1060,22 +1111,34 @@ fn replay_wal_file(
     snapshot: &mut StoreSnapshot,
     snap_lsn: u64,
     truncate_torn: bool,
-) -> Result<(usize, u64, u64), String> {
+) -> Result<(usize, u64, u64, Option<String>), String> {
     if !wal_path.exists() {
-        return Ok((0, 0, snap_lsn));
+        return Ok((0, 0, snap_lsn, None));
     }
     let bytes = fs::read(wal_path)
         .map_err(|e| format!("failed to read WAL '{}': {e}", wal_path.display()))?;
     let mut offset = 0usize;
     let mut valid_frames = 0usize;
     let mut last_lsn = snap_lsn;
+    let mut corrupt_reason: Option<String> = None;
 
     while offset < bytes.len() {
+        let rem = bytes.len() - offset;
         // Need at least magic(4) + len(4) + crc(4) = 12 bytes.
-        if bytes.len() - offset < 12 {
+        if rem < 12 {
+            let looks_like_torn_magic = rem <= 4 && WAL_MAGIC.starts_with(&bytes[offset..])
+                || (rem >= 4 && &bytes[offset..offset + 4] == WAL_MAGIC);
+            if valid_frames == 0 || !looks_like_torn_magic {
+                corrupt_reason = Some(format!(
+                    "corrupt state.wal: {rem} trailing/truncated byte(s) at offset {offset}"
+                ));
+            }
             break;
         }
         if &bytes[offset..offset + 4] != WAL_MAGIC {
+            corrupt_reason = Some(format!(
+                "corrupt state.wal: invalid WAL magic at offset {offset} ({rem} byte(s) remaining)"
+            ));
             break;
         }
         let len = u32::from_le_bytes([
@@ -1085,10 +1148,18 @@ fn replay_wal_file(
             bytes[offset + 7],
         ]) as usize;
         let Some(frame_end) = offset.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            corrupt_reason = Some(format!(
+                "corrupt state.wal: frame length overflow at offset {offset}"
+            ));
             break;
         };
         if frame_end > bytes.len() {
-            // Truncated trailing WAL frame.
+            // Truncated trailing WAL frame: only tolerated as power-loss tail after >=1 valid frame.
+            if valid_frames == 0 {
+                corrupt_reason = Some(format!(
+                    "corrupt state.wal: truncated frame at offset 0 ({rem} byte(s), 0 valid frames)"
+                ));
+            }
             break;
         }
         let payload_end = offset + 8 + len;
@@ -1100,13 +1171,21 @@ fn replay_wal_file(
         ]);
         let computed_crc = crc32c(&bytes[offset..payload_end]);
         if stored_crc != computed_crc {
-            // Torn/corrupted trailing WAL frame.
+            corrupt_reason = Some(format!(
+                "corrupt state.wal: CRC32C mismatch at offset {offset}"
+            ));
             break;
         }
         let Ok(text) = std::str::from_utf8(&bytes[offset + 8..payload_end]) else {
+            corrupt_reason = Some(format!(
+                "corrupt state.wal: invalid UTF-8 payload at offset {offset}"
+            ));
             break;
         };
         let Ok(frame_val) = JsonValue::parse(text) else {
+            corrupt_reason = Some(format!(
+                "corrupt state.wal: invalid JSON payload at offset {offset}"
+            ));
             break;
         };
 
@@ -1130,7 +1209,7 @@ fn replay_wal_file(
         offset = frame_end;
     }
 
-    if truncate_torn && offset < bytes.len() {
+    if truncate_torn && corrupt_reason.is_none() && offset < bytes.len() {
         let f = OpenOptions::new()
             .write(true)
             .open(wal_path)
@@ -1141,7 +1220,7 @@ fn replay_wal_file(
             .map_err(|e| format!("failed to sync truncated WAL: {e}"))?;
     }
 
-    Ok((valid_frames, offset as u64, last_lsn))
+    Ok((valid_frames, offset as u64, last_lsn, corrupt_reason))
 }
 
 // ============================================================================

@@ -6,7 +6,7 @@ Version 1 (`v0.1.1`, `SCHEMA_VERSION = 1`). Normative contract for `mnema`, `mne
 
 1. **Zero external dependencies:** `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` empty; no `[target.*]` dependencies; `Cargo.lock` contains strictly 1 package (`mnema`).
 2. **Memory safety:** `#![forbid(unsafe_code)]` on all crate roots (`src/lib.rs`, `src/main.rs`, `src/bin/mnema_mcp.rs`, `src/bin/mnema_serve.rs`).
-3. **Pinned Velum core:** `src/velum/` is a verbatim 32-file copy of `Velum/src/velum_core/` matching SHA-256 stamp `352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8`.
+3. **Pinned Velum core:** `src/velum/` is a verbatim 38-file copy of `Velum/src/velum_core/` (`v0.3.6`) matching SHA-256 stamp `b69971e0c5502ac9048d9025aab92a94e30da5690e5231939d9045734ce78e6d`.
 4. **Zero foreign writes:** Read-only tandem sync (`src/tandem.rs`) never creates, modifies, or deletes files inside any sibling Mem-Harness store.
 
 ## 2. Fail-Closed Configuration (`config.rs`)

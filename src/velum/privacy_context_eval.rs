@@ -287,10 +287,13 @@ pub(super) fn should_redact_context_value(
         return false;
     }
 
-    // Guard against multi-word English prose sentences in quoted assignments.
-    if eval_str.contains(' ') {
+    // Guard against multi-word English prose sentences while still catching
+    // space-separated auth schemes (`Bearer <tok>`, `Basic <b64>`, `hmac <hex>`).
+    if eval_str.bytes().any(|b| b.is_ascii_whitespace()) {
         match kind {
-            SecretKind::Token | SecretKind::Secret | SecretKind::Key => return false,
+            SecretKind::Token | SecretKind::Secret | SecretKind::Key => {
+                return has_secret_token_in_spaced_value(eval_str, kind);
+            }
             SecretKind::Password => {
                 if looks_like_english_sentence(eval_str) {
                     return false;
@@ -339,4 +342,144 @@ pub(super) fn should_redact_context_value(
         fast_shannon_entropy(eval_str).max(fast_shannon_entropy(trimmed_ws))
     };
     entropy >= kind.entropy_threshold()
+}
+
+fn is_auth_scheme_prefix(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "bearer"
+            | "basic"
+            | "token"
+            | "apikey"
+            | "api-key"
+            | "hmac"
+            | "digest"
+            | "oauth"
+            | "bot"
+            | "ssws"
+            | "mac"
+            | "jwt"
+            | "key"
+            | "secret"
+            | "sha256"
+            | "sha512"
+            | "hmac-sha256"
+            | "hmac-sha512"
+            | "aws4-hmac-sha256"
+    )
+}
+
+fn is_ssh_public_key_prefix(tok: &str) -> bool {
+    matches!(
+        tok,
+        "ssh-rsa"
+            | "ssh-ed25519"
+            | "ssh-dss"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+    )
+}
+
+fn looks_like_prose_or_camel_word(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.is_empty() {
+        return true;
+    }
+    if b.len() < 20 && b.iter().all(|c| c.is_ascii_lowercase() || *c == b'-') {
+        return true;
+    }
+    if b.iter().all(u8::is_ascii_alphabetic) {
+        if b.len() < 16 && b.iter().all(u8::is_ascii_uppercase) {
+            return true;
+        }
+        let mut uppers = 0usize;
+        let mut clean_camel = true;
+        for (idx, &ch) in b.iter().enumerate() {
+            if ch.is_ascii_uppercase() {
+                uppers += 1;
+                if idx + 2 >= b.len()
+                    || !b[idx + 1].is_ascii_lowercase()
+                    || !b[idx + 2].is_ascii_lowercase()
+                {
+                    clean_camel = false;
+                    break;
+                }
+            }
+        }
+        if clean_camel && uppers <= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_spaced_secret_token(tok: &str, kind: SecretKind, scheme_prefixed: bool) -> bool {
+    let char_len = tok.chars().count();
+    let min_len = if scheme_prefixed { 8 } else { 12 };
+    if char_len < min_len {
+        return false;
+    }
+    if is_env_var_ref(tok)
+        || is_benign_placeholder(tok)
+        || is_uuid(tok)
+        || looks_like_public_url(tok)
+        || looks_like_file_path(tok)
+        || looks_like_code_identifier(tok, kind)
+        || is_exact_redacted_sentinel(tok)
+        || looks_like_prose_or_camel_word(tok)
+    {
+        return false;
+    }
+    let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
+    let has_symbol = tok
+        .bytes()
+        .any(|b| b.is_ascii_punctuation() && b != b'_' && b != b'-');
+    let class_count =
+        (has_digit as u8) + (has_upper as u8) + (has_lower as u8) + (has_symbol as u8);
+    if class_count < 2 && char_len < 20 {
+        return false;
+    }
+    fast_shannon_entropy(tok) >= kind.entropy_threshold()
+}
+
+fn has_secret_token_in_spaced_value(eval_str: &str, kind: SecretKind) -> bool {
+    if looks_like_english_sentence(eval_str) {
+        return false;
+    }
+    let mut iter = eval_str.split_ascii_whitespace();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if is_ssh_public_key_prefix(first) {
+        return false;
+    }
+    let scheme_prefixed = is_auth_scheme_prefix(first);
+    for (idx, raw) in std::iter::once(first).chain(iter).enumerate() {
+        if idx == 0 && scheme_prefixed {
+            continue;
+        }
+        let cleaned = raw.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')'));
+        let tok = cleaned
+            .split_once('=')
+            .and_then(|(k, v)| {
+                let v = v.trim_matches(|c: char| matches!(c, '"' | '\''));
+                (!k.is_empty()
+                    && v.len() >= 8
+                    && !v.bytes().all(|b| b == b'=')
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                .then_some(v)
+            })
+            .unwrap_or(cleaned);
+        if is_spaced_secret_token(tok, kind, scheme_prefixed) {
+            return true;
+        }
+    }
+    false
 }

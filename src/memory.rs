@@ -14,7 +14,7 @@ use crate::types::{
 };
 use crate::velum::crypto::{sha256_hex, uuid_v7};
 use crate::velum::json::JsonValue;
-use crate::velum::privacy::redact;
+use crate::velum::privacy::{redact, PrivacyMode};
 use crate::velum::unicode::{tombstone_canonical, tombstone_hash};
 
 /// Unified error type across Mnema domain operations.
@@ -490,19 +490,104 @@ pub(crate) fn should_add_inverse_referenced_by(edge_type: EdgeType) -> bool {
     )
 }
 
+/// Scan and redact a single user-supplied string field under `mode`.
+/// Fails closed in [`PrivacyMode::Strict`] or when the privacy scanner reports an error.
+pub(crate) fn redact_field(
+    value: &str,
+    mode: PrivacyMode,
+    field_name: &str,
+) -> Result<String, MemoryError> {
+    if mode == PrivacyMode::Off || value.is_empty() {
+        return Ok(value.to_string());
+    }
+    let red = redact(value, mode).map_err(|e| {
+        MemoryError::PolicyDenied(format!("privacy scan failed for {field_name}: {e}"))
+    })?;
+    if red.rejected {
+        return Err(MemoryError::PolicyDenied(format!(
+            "privacy_strict_rejected: secrets detected in {field_name}"
+        )));
+    }
+    Ok(red.text)
+}
+
+/// Scan and redact every tag before deduplication.
+pub(crate) fn redact_tags(tags: &[String], mode: PrivacyMode) -> Result<Vec<String>, MemoryError> {
+    let mut out = Vec::with_capacity(tags.len());
+    for tag in tags {
+        out.push(redact_field(tag, mode, "tags")?);
+    }
+    Ok(out)
+}
+
+/// Scan and redact every key/value pair in a metadata map, including context-key assignments
+/// (`key=value`) so secrets placed under sensitive keys (e.g. `api_key`, `password`) are caught.
+pub(crate) fn redact_metadata_map(
+    meta: BTreeMap<String, String>,
+    mode: PrivacyMode,
+) -> Result<BTreeMap<String, String>, MemoryError> {
+    if mode == PrivacyMode::Off || meta.is_empty() {
+        return Ok(meta);
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in meta {
+        let k_red = redact_field(&k, mode, "metadata")?;
+        let mut v_red = redact_field(&v, mode, "metadata")?;
+        if !k_red.is_empty() && !v_red.is_empty() {
+            let pair = format!("{k_red}={v_red}");
+            let combined = redact(&pair, mode).map_err(|e| {
+                MemoryError::PolicyDenied(format!("privacy scan failed for metadata: {e}"))
+            })?;
+            if combined.rejected {
+                return Err(MemoryError::PolicyDenied(
+                    "privacy_strict_rejected: secrets detected in metadata".into(),
+                ));
+            }
+            if !combined.findings.is_empty() {
+                if let Some((_, rhs)) = combined.text.split_once('=') {
+                    v_red = rhs.to_string();
+                } else {
+                    v_red = combined.text;
+                }
+            }
+        }
+        out.insert(k_red, v_red);
+    }
+    Ok(out)
+}
+
+fn is_tombstone_edge_punct(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '\u{3002}'
+                | '\u{FF0E}'
+                | '\u{FF01}'
+                | '\u{FF1F}'
+                | '\u{FF0C}'
+                | '\u{FF1B}'
+                | '\u{FF1A}'
+                | '\u{3001}'
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '\u{2026}'
+                | '\u{2013}'
+                | '\u{2014}'
+                | '\u{00AB}'
+                | '\u{00BB}'
+        )
+}
+
 /// Mnema-level canonical tombstone form: applies Velum's NFKC + invisible-strip + casefold
-/// normalization, then strips trailing sentence-ending punctuation (`.`, `!`, `?`, `;`, `:`)
-/// so appending a trailing full stop cannot bypass a rejected-value tombstone.
+/// normalization, then strips leading/trailing ASCII and Unicode punctuation & whitespace
+/// so wrapping quotes or trailing punctuation (`.`, `,`, `"`, `!`, `?`, etc.) cannot bypass
+/// a rejected-value tombstone.
 pub fn mnema_tombstone_canonical(input: &str) -> String {
     let base = tombstone_canonical(input);
-    let trimmed = base
-        .trim_end_matches(|c: char| {
-            matches!(
-                c,
-                '.' | '!' | '?' | ';' | ':' | '\u{3002}' | '\u{FF0E}' | '\u{FF01}' | '\u{FF1F}'
-            ) || c.is_whitespace()
-        })
-        .trim();
+    let trimmed = base.trim_matches(is_tombstone_edge_punct);
     if trimmed.is_empty() {
         base
     } else {
@@ -565,29 +650,39 @@ pub fn remember(
         ));
     }
 
-    // 1. Privacy redaction (fail closed on Strict rejection or DoS budget error).
-    let red = redact(&req.content, cfg.privacy_mode)
-        .map_err(|e| MemoryError::PolicyDenied(format!("privacy scan failed: {e}")))?;
-    if red.rejected {
-        return Err(MemoryError::PolicyDenied(
-            "privacy_strict_rejected: secrets detected in memory content".into(),
-        ));
-    }
-    let content = red.text;
+    // 1. Privacy redaction across ALL user-supplied fields (fail closed on Strict or DoS budget error).
+    let content = redact_field(&req.content, cfg.privacy_mode, "memory content")?;
+    let redacted_tags = redact_tags(&req.tags, cfg.privacy_mode)?;
+    let redacted_metadata = redact_metadata_map(req.metadata.clone(), cfg.privacy_mode)?;
+    let redacted_room_raw = match req.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(redact_field(r, cfg.privacy_mode, "room")?),
+        None => None,
+    };
+    let redacted_external_ref = match req.external_ref.as_deref() {
+        Some(er) => Some(redact_field(er, cfg.privacy_mode, "external_ref")?),
+        None => None,
+    };
+    let redacted_source = match req.source.as_deref() {
+        Some(s) => Some(redact_field(s, cfg.privacy_mode, "source")?),
+        None => None,
+    };
+    let redacted_author = match req.author.as_deref() {
+        Some(a) => Some(redact_field(a, cfg.privacy_mode, "author")?),
+        None => None,
+    };
 
-    // 2. Permanent Rejected-Value Tombstone check (NFKC + invisible-stripped + trailing punctuation).
+    // 2. Permanent Rejected-Value Tombstone check (NFKC + invisible-stripped + edge punctuation).
     if is_tombstoned_content(&store.snapshot, &content) {
         return Err(MemoryError::RejectedValue("409 rejected_value".into()));
     }
 
     // 3. Resolve room alias & clean tags, then enforce global-only `[write_policy]`.
-    let resolved_room = req
-        .room
+    let resolved_room = redacted_room_raw
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|r| resolve_room_name(&store.snapshot, r));
-    let tags = clean_tags(&req.tags);
+    let tags = clean_tags(&redacted_tags);
     enforce_write_policy(cfg, session, &req, resolved_room.as_deref(), &tags)?;
 
     // 4. Validate bitemporal interval.
@@ -722,7 +817,7 @@ pub fn remember(
         id: new_id.clone(),
         content: content.clone(),
         tags,
-        metadata: req.metadata,
+        metadata: redacted_metadata,
         created_at_ms: now,
         updated_at_ms: now,
         access_count: 0,
@@ -739,18 +834,18 @@ pub fn remember(
         pinned: req.pinned,
         room: resolved_room,
         slug: None,
-        source: req.source,
+        source: redacted_source,
         source_type: req.source_type.unwrap_or(SourceType::Manual),
-        author: req.author.clone(),
+        author: redacted_author.clone(),
         author_type,
         trust_tier: req.trust_tier.unwrap_or(default_trust),
         source_hash: sha256_hex(content.as_bytes()),
-        external_ref: req.external_ref,
+        external_ref: redacted_external_ref,
         embedding: Some(embedding),
     };
 
     let backup_snapshot = store.snapshot.clone();
-    let actor = req.author.as_deref().unwrap_or("system");
+    let actor = redacted_author.as_deref().unwrap_or("system");
 
     store
         .snapshot
@@ -957,13 +1052,35 @@ pub fn update_memory(
         new_content_and_emb = Some((red.text, emb));
     }
 
-    let resolved_room_opt = req.room.map(|opt| {
-        opt.map(|r| resolve_room_name(&store.snapshot, r.trim()))
-            .filter(|r| !r.is_empty())
-    });
+    let redacted_tags_opt = match req.tags {
+        Some(t) => Some(redact_tags(&t, cfg.privacy_mode)?),
+        None => None,
+    };
+    let redacted_meta_opt = match req.metadata {
+        Some(m) => Some(redact_metadata_map(m, cfg.privacy_mode)?),
+        None => None,
+    };
+    let redacted_actor = match req.actor {
+        Some(a) => Some(redact_field(&a, cfg.privacy_mode, "actor")?),
+        None => None,
+    };
+    let resolved_room_opt = match req.room {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(r)) => {
+            let trimmed = r.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                let red_r = redact_field(trimmed, cfg.privacy_mode, "room")?;
+                let resolved = resolve_room_name(&store.snapshot, red_r.trim());
+                Some((!resolved.is_empty()).then_some(resolved))
+            }
+        }
+    };
 
     let now = now_ms();
-    let actor = req.actor.as_deref().unwrap_or("system");
+    let actor = redacted_actor.as_deref().unwrap_or("system");
     let backup = store.snapshot.clone();
 
     if let Some((new_text, new_emb)) = new_content_and_emb {
@@ -1000,11 +1117,10 @@ pub fn update_memory(
         let new_rec = MemoryRecord {
             id: new_id.clone(),
             content: new_text.clone(),
-            tags: req
-                .tags
+            tags: redacted_tags_opt
                 .map(|t| clean_tags(&t))
                 .unwrap_or(old_snapshot.tags),
-            metadata: req.metadata.unwrap_or(old_snapshot.metadata),
+            metadata: redacted_meta_opt.unwrap_or(old_snapshot.metadata),
             created_at_ms: eff_now,
             updated_at_ms: eff_now,
             access_count: 0,
@@ -1026,7 +1142,7 @@ pub fn update_memory(
             slug: None,
             source: old_snapshot.source,
             source_type: old_snapshot.source_type,
-            author: req.actor.clone().or(old_snapshot.author),
+            author: redacted_actor.clone().or(old_snapshot.author),
             author_type: old_snapshot.author_type,
             trust_tier: old_snapshot.trust_tier,
             source_hash: sha256_hex(new_text.as_bytes()),
@@ -1110,10 +1226,10 @@ pub fn update_memory(
             }
         }
 
-        if let Some(tags) = req.tags {
+        if let Some(tags) = redacted_tags_opt {
             mem.tags = clean_tags(&tags);
         }
-        if let Some(meta) = req.metadata {
+        if let Some(meta) = redacted_meta_opt {
             mem.metadata = meta;
         }
         if let Some(room) = resolved_room_opt {
@@ -1156,6 +1272,15 @@ pub fn update_memory(
     Ok(updated)
 }
 
+fn safe_tombstone_preview(raw: &str, privacy_mode: PrivacyMode) -> Result<String, MemoryError> {
+    // Redact FULL raw text BEFORE lowercasing or 120-char truncation so secrets spanning
+    // char 120 or requiring case preservation (e.g. AKIA...) are always caught.
+    let redacted_raw = redact_field(raw, privacy_mode, "tombstone canonical_preview")?;
+    let canon = mnema_tombstone_canonical(&redacted_raw);
+    let redacted_canon = redact_field(&canon, privacy_mode, "tombstone canonical_preview")?;
+    Ok(redacted_canon.chars().take(120).collect())
+}
+
 /// Deprecate/forget a memory and optionally create a permanent NFKC + invisible-stripped tombstone
 /// that survives Dream Phase 6 pruning.
 pub fn forget_memory(
@@ -1165,10 +1290,43 @@ pub fn forget_memory(
     reason: &str,
     actor: Option<&str>,
 ) -> Result<MemoryRecord, MemoryError> {
+    forget_memory_with_privacy(
+        store,
+        id_or_prefix,
+        tombstone,
+        reason,
+        actor,
+        PrivacyMode::Redact,
+    )
+}
+
+/// Privacy-aware [`forget_memory`] scanning `reason`, `actor`, and `canonical_preview`.
+pub fn forget_memory_with_privacy(
+    store: &mut MnemaStore,
+    id_or_prefix: &str,
+    tombstone: bool,
+    reason: &str,
+    actor: Option<&str>,
+    privacy_mode: PrivacyMode,
+) -> Result<MemoryRecord, MemoryError> {
     ensure_writable(store)?;
+    let clean_reason = redact_field(reason, privacy_mode, "forget reason")?;
+    let clean_actor = redact_field(actor.unwrap_or("system"), privacy_mode, "actor")?;
     let id = resolve_memory_id(&store.snapshot, id_or_prefix)?;
     let now = now_ms();
-    let actor_str = actor.unwrap_or("system");
+    let actor_str = clean_actor.as_str();
+    let preview_opt = if tombstone {
+        let content_for_preview = store
+            .snapshot
+            .memories
+            .get(&id)
+            .ok_or_else(|| MemoryError::NotFound(format!("memory not found: {id}")))?
+            .content
+            .clone();
+        Some(safe_tombstone_preview(&content_for_preview, privacy_mode)?)
+    } else {
+        None
+    };
     let backup = store.snapshot.clone();
 
     let forgotten = {
@@ -1177,22 +1335,20 @@ pub fn forget_memory(
             .memories
             .get_mut(&id)
             .ok_or_else(|| MemoryError::NotFound(format!("memory not found: {id}")))?;
-        deprecate_target_preserving_valid_until(mem, reason.to_string(), now);
+        deprecate_target_preserving_valid_until(mem, clean_reason.clone(), now);
         mem.clone()
     };
 
-    if tombstone {
+    if let Some(preview) = preview_opt {
         let hash = mnema_tombstone_hash(&forgotten.content);
-        let canon = mnema_tombstone_canonical(&forgotten.content);
-        let preview: String = canon.chars().take(120).collect();
         store.snapshot.tombstones.insert(
             hash.clone(),
             TombstoneRecord {
                 hash,
                 canonical_preview: preview,
-                reason: reason.to_string(),
+                reason: clean_reason.clone(),
                 created_at_ms: now,
-                actor: actor_str.to_string(),
+                actor: clean_actor.clone(),
             },
         );
     }
@@ -1206,13 +1362,13 @@ pub fn forget_memory(
         },
         &id,
         actor_str,
-        format!("reason={reason}; tombstone={tombstone}"),
+        format!("reason={clean_reason}; tombstone={tombstone}"),
     );
 
     let payload = JsonValue::object(vec![
         ("id", JsonValue::Str(id)),
         ("tombstone", JsonValue::Bool(tombstone)),
-        ("reason", JsonValue::Str(reason.to_string())),
+        ("reason", JsonValue::Str(clean_reason)),
     ]);
     if let Err(err) = store.commit_frame("forget_memory", &payload) {
         store.snapshot = backup;
@@ -1241,33 +1397,45 @@ pub fn forget_bulk(
             "admin_policy: bulk delete over MCP is disabled".into(),
         ));
     }
+    let clean_reason = redact_field(reason, cfg.privacy_mode, "forget reason")?;
+    let clean_actor = redact_field(actor.unwrap_or("system"), cfg.privacy_mode, "actor")?;
 
     let mut resolved = Vec::with_capacity(ids.len());
     for raw in ids {
         resolved.push(resolve_memory_id(&store.snapshot, raw)?);
     }
+    let mut previews: Vec<Option<String>> = Vec::with_capacity(resolved.len());
+    for id in &resolved {
+        if tombstone {
+            let preview = match store.snapshot.memories.get(id) {
+                Some(m) => Some(safe_tombstone_preview(&m.content, cfg.privacy_mode)?),
+                None => None,
+            };
+            previews.push(preview);
+        } else {
+            previews.push(None);
+        }
+    }
 
     let now = now_ms();
-    let actor_str = actor.unwrap_or("system");
+    let actor_str = clean_actor.as_str();
     let backup = store.snapshot.clone();
     let mut out = Vec::with_capacity(resolved.len());
 
-    for id in &resolved {
+    for (id, preview_opt) in resolved.iter().zip(previews.into_iter()) {
         if let Some(mem) = store.snapshot.memories.get_mut(id) {
-            deprecate_target_preserving_valid_until(mem, reason.to_string(), now);
+            deprecate_target_preserving_valid_until(mem, clean_reason.clone(), now);
             let snapshot_mem = mem.clone();
-            if tombstone {
+            if let Some(preview) = preview_opt {
                 let hash = mnema_tombstone_hash(&snapshot_mem.content);
-                let canon = mnema_tombstone_canonical(&snapshot_mem.content);
-                let preview: String = canon.chars().take(120).collect();
                 store.snapshot.tombstones.insert(
                     hash.clone(),
                     TombstoneRecord {
                         hash,
                         canonical_preview: preview,
-                        reason: reason.to_string(),
+                        reason: clean_reason.clone(),
                         created_at_ms: now,
-                        actor: actor_str.to_string(),
+                        actor: clean_actor.clone(),
                     },
                 );
             }
@@ -1280,7 +1448,7 @@ pub fn forget_bulk(
                 },
                 id,
                 actor_str,
-                format!("bulk forget reason={reason}"),
+                format!("bulk forget reason={clean_reason}"),
             );
             out.push(snapshot_mem);
         }
@@ -1309,22 +1477,34 @@ pub fn tombstone_add(
     reason: &str,
     actor: &str,
 ) -> Result<TombstoneRecord, MemoryError> {
+    tombstone_add_with_privacy(store, value, reason, actor, PrivacyMode::Redact)
+}
+
+/// Privacy-aware [`tombstone_add`] scanning `canonical_preview`, `reason`, and `actor`.
+pub fn tombstone_add_with_privacy(
+    store: &mut MnemaStore,
+    value: &str,
+    reason: &str,
+    actor: &str,
+    privacy_mode: PrivacyMode,
+) -> Result<TombstoneRecord, MemoryError> {
     ensure_writable(store)?;
     if value.trim().is_empty() {
         return Err(MemoryError::InvalidInput(
             "tombstone value cannot be empty".into(),
         ));
     }
+    let clean_reason = redact_field(reason, privacy_mode, "tombstone reason")?;
+    let clean_actor = redact_field(actor, privacy_mode, "tombstone actor")?;
+    let preview = safe_tombstone_preview(value, privacy_mode)?;
     let now = now_ms();
     let hash = mnema_tombstone_hash(value);
-    let canon = mnema_tombstone_canonical(value);
-    let preview: String = canon.chars().take(120).collect();
     let rec = TombstoneRecord {
         hash: hash.clone(),
         canonical_preview: preview,
-        reason: reason.to_string(),
+        reason: clean_reason.clone(),
         created_at_ms: now,
-        actor: actor.to_string(),
+        actor: clean_actor.clone(),
     };
     let backup = store.snapshot.clone();
     store.snapshot.tombstones.insert(hash.clone(), rec.clone());
@@ -1332,8 +1512,8 @@ pub fn tombstone_add(
         &mut store.snapshot,
         "tombstone_add",
         &hash,
-        actor,
-        reason.to_string(),
+        &clean_actor,
+        clean_reason,
     );
     let payload = JsonValue::object(vec![("hash", JsonValue::Str(hash))]);
     if let Err(err) = store.commit_frame("tombstone_add", &payload) {
@@ -1387,7 +1567,19 @@ pub fn supersede_memory(
     old_id: &str,
     reason: &str,
 ) -> Result<MemoryEdge, MemoryError> {
+    supersede_memory_with_privacy(store, new_id, old_id, reason, PrivacyMode::Redact)
+}
+
+/// Privacy-aware [`supersede_memory`] scanning `reason` under `privacy_mode`.
+pub fn supersede_memory_with_privacy(
+    store: &mut MnemaStore,
+    new_id: &str,
+    old_id: &str,
+    reason: &str,
+    privacy_mode: PrivacyMode,
+) -> Result<MemoryEdge, MemoryError> {
     ensure_writable(store)?;
+    let clean_reason = redact_field(reason, privacy_mode, "supersede reason")?;
     let resolved_new = resolve_memory_id(&store.snapshot, new_id)?;
     let resolved_old = resolve_memory_id(&store.snapshot, old_id)?;
     if resolved_new == resolved_old {
@@ -1400,10 +1592,10 @@ pub fn supersede_memory(
     let backup = store.snapshot.clone();
 
     if let Some(old_mem) = store.snapshot.memories.get_mut(&resolved_old) {
-        let deprecate_msg = if reason.trim().is_empty() {
+        let deprecate_msg = if clean_reason.trim().is_empty() {
             format!("superseded by {resolved_new}")
         } else {
-            reason.to_string()
+            clean_reason.clone()
         };
         deprecate_target_preserving_valid_until(old_mem, deprecate_msg, now);
     }
@@ -1415,10 +1607,10 @@ pub fn supersede_memory(
         EdgeType::Supersedes,
         1.0,
         now,
-        if reason.trim().is_empty() {
+        if clean_reason.trim().is_empty() {
             None
         } else {
-            Some(reason.to_string())
+            Some(clean_reason.clone())
         },
     );
     let _ = add_edge_if_absent(
@@ -1436,7 +1628,7 @@ pub fn supersede_memory(
         "supersede",
         &resolved_old,
         "system",
-        format!("superseded by {resolved_new}: {reason}"),
+        format!("superseded by {resolved_new}: {clean_reason}"),
     );
 
     let payload = JsonValue::object(vec![

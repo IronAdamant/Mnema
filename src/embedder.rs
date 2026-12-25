@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::config::MnemaConfig;
+use crate::embedder_http::HttpEmbedder;
 use crate::fuzzy::{char_trigrams, split_identifier};
 use crate::transformer::QuantizedTransformer;
 use crate::vec_index::l2_normalize;
@@ -461,6 +462,7 @@ impl Embedder for DimensionCheckEmbedder {
 pub struct CachedEmbedder {
     inner: Arc<dyn Embedder>,
     cache_path: Option<PathBuf>,
+    lazy_persist: bool,
     entries: Mutex<HashMap<String, Vec<f32>>>,
 }
 
@@ -471,6 +473,19 @@ impl CachedEmbedder {
         Self {
             inner,
             cache_path: Some(cache_path),
+            lazy_persist: false,
+            entries: Mutex::new(loaded),
+        }
+    }
+
+    /// Open a persistent `embed_cache.wal` cache that only writes to disk once a Mnema
+    /// store already exists on disk (zero disk writes during read probes on uninitialized homes).
+    pub fn open_lazy(inner: Arc<dyn Embedder>, cache_path: PathBuf) -> Self {
+        let loaded = load_embed_cache_wal(&cache_path, inner.dims());
+        Self {
+            inner,
+            cache_path: Some(cache_path),
+            lazy_persist: true,
             entries: Mutex::new(loaded),
         }
     }
@@ -480,6 +495,7 @@ impl CachedEmbedder {
         Self {
             inner,
             cache_path: None,
+            lazy_persist: false,
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -530,7 +546,13 @@ impl Embedder for CachedEmbedder {
         }
 
         if let Some(ref path) = self.cache_path {
-            let _ = append_embed_cache_wal(path, &key, &vec);
+            let allow_write = !self.lazy_persist
+                || path
+                    .parent()
+                    .is_some_and(crate::recall_sync::mnema_store_exists_on_disk);
+            if allow_write {
+                let _ = append_embed_cache_wal(path, &key, &vec);
+            }
         }
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(key, vec.clone());
@@ -675,15 +697,21 @@ impl Embedder for FallbackEmbedder {
 
 /// Build the configured 4-tier embedder with persistent `embed_cache.wal` and fallback.
 pub fn build_embedder(cfg: &MnemaConfig) -> Arc<dyn Embedder> {
-    build_embedder_inner(cfg, false)
+    build_embedder_inner(cfg, false, false)
+}
+
+/// Build the configured 4-tier embedder with lazy persistence: never creates `MNEMA_HOME`
+/// or `embed_cache.wal` until a Mnema store exists on disk (safe for MCP startup & read probes).
+pub fn build_embedder_lazy(cfg: &MnemaConfig) -> Arc<dyn Embedder> {
+    build_embedder_inner(cfg, false, true)
 }
 
 /// Build the configured 4-tier embedder in strictly read-only mode (zero disk writes).
 pub fn build_embedder_readonly(cfg: &MnemaConfig) -> Arc<dyn Embedder> {
-    build_embedder_inner(cfg, true)
+    build_embedder_inner(cfg, true, false)
 }
 
-fn build_embedder_inner(cfg: &MnemaConfig, readonly: bool) -> Arc<dyn Embedder> {
+fn build_embedder_inner(cfg: &MnemaConfig, readonly: bool, lazy: bool) -> Arc<dyn Embedder> {
     let tier = cfg.embedder_tier.trim().to_ascii_lowercase();
     let cache_path = cfg.home_dir.join("embed_cache.wal");
 
@@ -691,6 +719,8 @@ fn build_embedder_inner(cfg: &MnemaConfig, readonly: bool) -> Arc<dyn Embedder> 
         let checked: Arc<dyn Embedder> = Arc::new(DimensionCheckEmbedder::new(raw));
         if readonly {
             Arc::new(CachedEmbedder::new_memory_only(checked))
+        } else if lazy {
+            Arc::new(CachedEmbedder::open_lazy(checked, cache_path.clone()))
         } else {
             Arc::new(CachedEmbedder::open(checked, cache_path.clone()))
         }
@@ -698,6 +728,16 @@ fn build_embedder_inner(cfg: &MnemaConfig, readonly: bool) -> Arc<dyn Embedder> 
 
     if tier == "lexical" {
         return wrap_primary(Arc::new(LexicalHashEmbedder::new()));
+    }
+
+    // Opt-in HTTP embedder (strictly disabled & offline unless explicitly enabled in global config).
+    // Always wrapped inside CachedEmbedder and inside FallbackEmbedder so fallback vectors are
+    // NEVER cached under the primary HTTP embedder's key.
+    if cfg.http_embedder.is_active(&tier) {
+        if let Ok(http_emb) = HttpEmbedder::from_config(&cfg.http_embedder) {
+            let primary = wrap_primary(Arc::new(http_emb));
+            return Arc::new(FallbackEmbedder::with_lexical_fallback(primary));
+        }
     }
 
     // Try Tier 2 (.mllm)

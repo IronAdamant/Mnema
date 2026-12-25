@@ -14,8 +14,9 @@ use crate::types::{
 use crate::velum::json::JsonValue;
 
 pub use crate::mcp_format::{
-    cap_chars, format_compact_recall_json, hit_to_compact_json, opt_timestamp_ms,
-    parse_timestamp_json, parse_timestamp_str, DEFAULT_MAX_RESPONSE_CHARS, MAX_HIT_CONTENT_CHARS,
+    cap_chars, format_compact_recall_json, format_compact_recall_json_with_verbose,
+    hit_to_compact_json, opt_timestamp_ms, parse_timestamp_json, parse_timestamp_str,
+    DEFAULT_COMPACT_MAX_BYTES, DEFAULT_MAX_RESPONSE_CHARS, MAX_HIT_CONTENT_CHARS,
 };
 
 /// Known valid `sources` names for `mnema_recall`.
@@ -207,6 +208,9 @@ pub fn parse_recall_query_strict(
         "explain",
         "enrich",
         "session_id",
+        "project_root",
+        "allow_home_root",
+        "verbose",
     ];
     reject_unknown_params(v, tool_name, ALLOWED)?;
 
@@ -302,6 +306,8 @@ pub fn parse_remember_request_strict(
         "external_ref",
         "links",
         "session_id",
+        "project_root",
+        "allow_home_root",
     ];
     reject_unknown_params(v, "mnema_remember", ALLOWED)?;
 

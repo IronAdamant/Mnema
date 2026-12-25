@@ -2,11 +2,14 @@
 //! recall outputs (finding 8), plus pure-`std` ISO-8601 / epoch timestamp parsing (finding 7).
 
 use crate::types::RecallHit;
+use crate::velum::compact::{shape_json_items, CompactConfig};
 use crate::velum::json::JsonValue;
 
 /// Maximum characters of a single recall hit's `content` returned in compact MCP output.
 pub const MAX_HIT_CONTENT_CHARS: usize = 600;
-/// Maximum total UTF-8 characters for a compact MCP recall response payload.
+/// Default compact JSON byte budget (`<= 3 KiB`) matching suite inline MCP budgets.
+pub const DEFAULT_COMPACT_MAX_BYTES: usize = 3072;
+/// Maximum total UTF-8 characters for legacy/pack-capped recall payloads.
 pub const DEFAULT_MAX_RESPONSE_CHARS: usize = 12_000;
 
 /// Parse an optional timestamp from `primary` or `alias` JSON key: accepts epoch ms (integer or
@@ -215,6 +218,68 @@ pub fn hit_to_compact_json(hit: &RecallHit, max_hit_chars: usize) -> JsonValue {
     JsonValue::object(fields)
 }
 
+/// Assemble a compact JSON recall response strictly bounded by `velum::compact` when
+/// `verbose == false` (emitting `truncated_count` and `verbose_hint` on truncation), or
+/// full unclipped output when `verbose == true`.
+pub fn format_compact_recall_json_with_verbose(
+    strategy: &str,
+    hits: &[RecallHit],
+    why_empty: Option<&str>,
+    max_hit_chars: usize,
+    max_total_bytes: usize,
+    verbose: bool,
+) -> String {
+    let items: Vec<JsonValue> = hits
+        .iter()
+        .map(|h| {
+            if verbose {
+                h.to_json()
+            } else {
+                hit_to_compact_json(h, max_hit_chars)
+            }
+        })
+        .collect();
+
+    let mut base: Vec<(&str, JsonValue)> = vec![
+        ("strategy", JsonValue::Str(strategy.to_string())),
+        ("count", JsonValue::Int(items.len() as i64)),
+    ];
+    if hits.is_empty() {
+        if let Some(why) = why_empty {
+            base.push(("why_empty", JsonValue::Str(why.to_string())));
+        }
+    }
+
+    let cfg = if verbose {
+        CompactConfig::verbose()
+    } else {
+        CompactConfig::compact(max_total_bytes)
+    };
+    let mut shaped = shape_json_items(base, "hits", items, &cfg);
+    if shaped.truncated {
+        if let Some(kept) = shaped
+            .value
+            .get("hits")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len)
+        {
+            // Always update `count` to match the returned `hits` array length
+            // (`kept <= hits.len()`, so digit length never grows).
+            shaped.value.set_key("count", JsonValue::Int(kept as i64));
+            let base_consistent = shaped.value.to_json_string();
+            let mut enriched = shaped.value.clone();
+            enriched.set_key("truncated", JsonValue::Bool(true));
+            enriched.set_key("total_hits", JsonValue::Int(hits.len() as i64));
+            let enriched_ser = enriched.to_json_string();
+            if enriched_ser.len() <= max_total_bytes {
+                return enriched_ser;
+            }
+            return base_consistent;
+        }
+    }
+    shaped.serialized
+}
+
 /// Assemble a compact JSON recall response capped per-hit and in total bytes, including
 /// `why_empty` whenever `hits` is empty.
 pub fn format_compact_recall_json(
@@ -224,35 +289,14 @@ pub fn format_compact_recall_json(
     max_hit_chars: usize,
     max_total_chars: usize,
 ) -> String {
-    let mut packed: Vec<JsonValue> = Vec::with_capacity(hits.len());
-    let mut used_bytes = 96usize;
-    let mut truncated_list = false;
-    for hit in hits {
-        let val = hit_to_compact_json(hit, max_hit_chars);
-        let serialized_len = val.to_json_string().len() + 1;
-        if !packed.is_empty() && used_bytes + serialized_len > max_total_chars {
-            truncated_list = true;
-            break;
-        }
-        used_bytes += serialized_len;
-        packed.push(val);
-    }
-
-    let mut fields: Vec<(&str, JsonValue)> = vec![
-        ("strategy", JsonValue::Str(strategy.to_string())),
-        ("count", JsonValue::Int(packed.len() as i64)),
-        ("hits", JsonValue::Array(packed)),
-    ];
-    if truncated_list {
-        fields.push(("truncated", JsonValue::Bool(true)));
-        fields.push(("total_hits", JsonValue::Int(hits.len() as i64)));
-    }
-    if hits.is_empty() {
-        if let Some(why) = why_empty {
-            fields.push(("why_empty", JsonValue::Str(why.to_string())));
-        }
-    }
-    JsonValue::object(fields).to_json_string()
+    format_compact_recall_json_with_verbose(
+        strategy,
+        hits,
+        why_empty,
+        max_hit_chars,
+        max_total_chars,
+        false,
+    )
 }
 
 #[cfg(test)]

@@ -2,10 +2,10 @@
 
 use std::collections::HashSet;
 
-use super::toml::{insert_nested_inline, BuildTable, BuildValue, TomlError, TomlValue};
+use super::toml::{
+    insert_nested_inline, BuildTable, BuildValue, TomlError, TomlValue, MAX_NESTING_DEPTH,
+};
 use super::toml_scalar::Cursor;
-
-const MAX_NESTING_DEPTH: usize = 128;
 
 pub(super) fn parse_document(input: &str) -> Result<TomlValue, TomlError> {
     parse_document_with_probes(input).map(|(val, _)| val)
@@ -30,6 +30,7 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
+        let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
         Self {
             cur: Cursor::new(src),
             root: BuildTable::new(),
@@ -110,13 +111,18 @@ impl<'a> Parser<'a> {
     fn parse_key_value_statement(&mut self) -> Result<(), TomlError> {
         let start_line = self.cur.line;
         let keys = self.parse_dotted_key()?;
+        let base_len = self.current_table.len();
+        if base_len.saturating_add(keys.len()) > MAX_NESTING_DEPTH {
+            return Err(TomlError::new("maximum nesting depth exceeded", start_line));
+        }
         self.cur.skip_inline_ws();
         if self.cur.peek() != Some(b'=') {
             return Err(TomlError::new("expected '=' after key", self.cur.line));
         }
         self.cur.pos += 1;
         self.cur.skip_inline_ws();
-        let value = self.parse_value(0)?;
+        let val_depth = base_len.saturating_add(keys.len()).saturating_sub(1);
+        let value = self.parse_value(val_depth)?;
         let is_inline_table = matches!(value, BuildValue::Table(_));
         self.cur.expect_eol_or_eof()?;
 
@@ -265,6 +271,9 @@ impl<'a> Parser<'a> {
         value: BuildValue,
         line: usize,
     ) -> Result<Vec<PathStep>, TomlError> {
+        if base_path.len().saturating_add(keys.len()) > MAX_NESTING_DEPTH {
+            return Err(TomlError::new("maximum nesting depth exceeded", line));
+        }
         let mut cur = &mut self.root;
         let mut full_path = Vec::with_capacity(base_path.len() + keys.len());
         for (seg, arr_idx) in base_path {
@@ -326,6 +335,12 @@ impl<'a> Parser<'a> {
         loop {
             self.cur.skip_inline_ws();
             if self.cur.peek() == Some(b'.') {
+                if keys.len() >= MAX_NESTING_DEPTH {
+                    return Err(TomlError::new(
+                        "maximum nesting depth exceeded",
+                        self.cur.line,
+                    ));
+                }
                 self.cur.pos += 1;
                 self.cur.skip_inline_ws();
                 keys.push(self.parse_single_key()?);
@@ -450,6 +465,12 @@ impl<'a> Parser<'a> {
         loop {
             self.cur.skip_inline_ws();
             let keys = self.parse_dotted_key()?;
+            if depth.saturating_add(keys.len()) > MAX_NESTING_DEPTH {
+                return Err(TomlError::new(
+                    "maximum nesting depth exceeded",
+                    self.cur.line,
+                ));
+            }
             self.cur.skip_inline_ws();
             if self.cur.peek() != Some(b'=') {
                 return Err(TomlError::new(
@@ -459,8 +480,9 @@ impl<'a> Parser<'a> {
             }
             self.cur.pos += 1;
             self.cur.skip_inline_ws();
-            let val = self.parse_value(depth)?;
-            insert_nested_inline(&mut table, &keys, val, start_line, &mut self.probes)?;
+            let val_depth = depth.saturating_add(keys.len()).saturating_sub(1);
+            let val = self.parse_value(val_depth)?;
+            insert_nested_inline(&mut table, &keys, val, depth, start_line, &mut self.probes)?;
             self.cur.skip_inline_ws();
             match self.cur.peek() {
                 Some(b',') => {

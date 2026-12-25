@@ -4,10 +4,7 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
-#[cfg(windows)]
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -15,6 +12,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::json::JsonValue;
+#[cfg(windows)]
+use super::os_tools_resolve::resolve_trusted_taskkill;
+use super::os_tools_resolve::{is_bare_git, is_bare_ssh_keygen, is_protected_tool_wrapper};
+pub use super::os_tools_resolve::{
+    resolve_command, resolve_trusted_git, resolve_trusted_sibling, resolve_trusted_ssh_keygen,
+};
 
 /// Execution/probe outcome recorded in a tool ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,64 +92,15 @@ impl fmt::Display for OsToolError {
 
 impl Error for OsToolError {}
 
-/// Checks whether `name` exists as an executable binary on `PATH` without spawning a process.
+/// Checks whether `name` resolves to an executable binary without spawning a process.
+///
+/// Rejects `.cmd`/`.bat`/`.com` wrappers for `ssh-keygen` and `git`, and resolves
+/// `ssh-keygen` strictly from trusted OS locations rather than caller `PATH`.
 pub fn probe_binary(name: &str) -> ToolLedgerState {
-    if name.is_empty() || name.contains('\0') {
-        return ToolLedgerState::NotInstalled;
-    }
-
-    let candidate = Path::new(name);
-    if candidate.components().count() > 1 {
-        return if is_executable_file(candidate) {
-            ToolLedgerState::Pass
-        } else {
-            ToolLedgerState::NotInstalled
-        };
-    }
-
-    let path_var = match env::var_os("PATH") {
-        Some(v) => v,
-        None => return ToolLedgerState::NotInstalled,
-    };
-
-    for dir in env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let full = dir.join(name);
-        if is_executable_file(&full) {
-            return ToolLedgerState::Pass;
-        }
-        #[cfg(windows)]
-        {
-            for ext in [".exe", ".cmd", ".bat", ".com"] {
-                let with_ext = dir.join(format!("{name}{ext}"));
-                if is_executable_file(&with_ext) {
-                    return ToolLedgerState::Pass;
-                }
-            }
-        }
-    }
-
-    ToolLedgerState::NotInstalled
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
+    if resolve_command(name).is_some() {
+        ToolLedgerState::Pass
+    } else {
+        ToolLedgerState::NotInstalled
     }
 }
 
@@ -234,12 +188,29 @@ impl PipeCapture {
     }
 }
 
+/// Maximum wait budget for Windows `taskkill /F /T` so multi-level `.cmd -> child -> grandchild`
+/// process trees finish terminating cleanly without leaking orphans.
+#[cfg(windows)]
+const WINDOWS_TASKKILL_WAIT: Duration = Duration::from_millis(3000);
+
+/// Upper bound used when `Instant::checked_add(timeout)` would overflow (e.g. `u64::MAX`).
+const MAX_DEADLINE_HORIZON: Duration = Duration::from_secs(365 * 24 * 60 * 60 * 10);
+
+fn deadline_after(now: Instant, timeout: Duration) -> Instant {
+    if let Some(d) = now.checked_add(timeout) {
+        return d;
+    }
+    now.checked_add(MAX_DEADLINE_HORIZON)
+        .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 60 * 60)))
+        .unwrap_or(now)
+}
+
 fn run_kill_helper_bounded(mut cmd: Command, max_wait: Duration) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Ok(mut helper) = cmd.spawn() {
-        let stop_at = Instant::now() + max_wait;
+        let stop_at = deadline_after(Instant::now(), max_wait);
         loop {
             match helper.try_wait() {
                 Ok(Some(_)) => break,
@@ -264,13 +235,11 @@ fn run_kill_helper_bounded(mut cmd: Command, max_wait: Duration) {
 fn kill_process_tree(pid: u32, child: Option<&mut Child>) {
     #[cfg(windows)]
     {
-        let taskkill = env::var_os("SystemRoot")
-            .map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("taskkill"));
-        let mut cmd = Command::new(taskkill);
-        cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
-        run_kill_helper_bounded(cmd, Duration::from_millis(500));
+        if let Some(taskkill) = resolve_trusted_taskkill() {
+            let mut cmd = Command::new(taskkill);
+            cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+            run_kill_helper_bounded(cmd, WINDOWS_TASKKILL_WAIT);
+        }
     }
     #[cfg(unix)]
     {
@@ -312,8 +281,31 @@ pub fn run_with_deadline(
             "invalid binary name",
         ));
     }
+    if is_protected_tool_wrapper(bin) {
+        return Err(OsToolError::new(
+            ToolLedgerState::Fail,
+            format!("refusing script wrapper for trusted tool '{bin}'"),
+        ));
+    }
+    let resolved_bin: PathBuf = if is_bare_ssh_keygen(bin) {
+        resolve_trusted_ssh_keygen().ok_or_else(|| {
+            OsToolError::new(
+                ToolLedgerState::NotInstalled,
+                "trusted ssh-keygen executable not found",
+            )
+        })?
+    } else if is_bare_git(bin) {
+        resolve_trusted_git().ok_or_else(|| {
+            OsToolError::new(
+                ToolLedgerState::NotInstalled,
+                "trusted git executable not found",
+            )
+        })?
+    } else {
+        PathBuf::from(bin)
+    };
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&resolved_bin);
     cmd.args(args);
     cmd.env_clear();
 
@@ -381,7 +373,7 @@ pub fn run_with_deadline(
         .take()
         .map(|pipe| PipeCapture::spawn(pipe, max_output));
 
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline_after(Instant::now(), timeout);
     let mut timed_out = false;
     let exit_status = loop {
         match child.try_wait() {
@@ -404,7 +396,7 @@ pub fn run_with_deadline(
 
     let (stdout, stderr) = if timed_out {
         drop(stdin_writer);
-        let grace_until = Instant::now() + Duration::from_millis(50);
+        let grace_until = deadline_after(Instant::now(), Duration::from_millis(50));
         let out = stdout_cap
             .map(|c| c.finish_by(grace_until).0)
             .unwrap_or_default();
@@ -459,5 +451,14 @@ mod tests {
             j.get("state").and_then(JsonValue::as_str),
             Some("not_installed")
         );
+    }
+
+    #[test]
+    fn deadline_after_caps_overflow_and_windows_taskkill_wait_is_generous() {
+        let now = Instant::now();
+        let capped = deadline_after(now, Duration::from_secs(u64::MAX));
+        assert!(capped >= now);
+        #[cfg(windows)]
+        assert!(WINDOWS_TASKKILL_WAIT >= Duration::from_millis(3000));
     }
 }

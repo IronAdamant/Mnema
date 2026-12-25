@@ -345,7 +345,11 @@ fn p2_fixes_viewer_token_charset_null_aliases_links_search_sources_and_http_rout
         .and_then(|v| v.get("text"))
         .and_then(JsonValue::as_str)
         .unwrap();
-    let anchor_id = JsonValue::parse(r1_text)
+    let r1_body = r1_text
+        .strip_prefix("<stored-data>\n")
+        .and_then(|s| s.strip_suffix("\n</stored-data>"))
+        .unwrap_or(r1_text);
+    let anchor_id = JsonValue::parse(r1_body)
         .unwrap()
         .get("id")
         .and_then(JsonValue::as_str)

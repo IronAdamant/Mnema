@@ -5,14 +5,13 @@
 use crate::config::MnemaConfig;
 use crate::docs::{chunk_markdown_fence_aware, doc_mean_embedding};
 use crate::embedder::Embedder;
-use crate::memory::{cosine_similarity, push_timeline_event, MemoryError};
+use crate::memory::{cosine_similarity, push_timeline_event, redact_field, MemoryError};
 use crate::store::MnemaStore;
 use crate::types::{
     now_ms, DocumentRecord, SkillLedgerEntry, SkillRecord, SkillVersion, StoreSnapshot,
 };
 use crate::velum::crypto::{sha256_hex, uuid_v7};
 use crate::velum::json::JsonValue;
-use crate::velum::privacy::redact;
 
 /// Maximum recommended skill markdown size before emitting a lint warning.
 const MAX_SKILL_RECOMMENDED_BYTES: usize = 32 * 1024;
@@ -494,19 +493,21 @@ pub fn skill_propose(
         return Err(MemoryError::Storage("store is opened read-only".into()));
     }
 
-    let red = redact(content, cfg.privacy_mode)
-        .map_err(|e| MemoryError::PolicyDenied(format!("privacy scan failed: {e}")))?;
-    if red.rejected {
-        return Err(MemoryError::PolicyDenied(
-            "privacy_strict_rejected: secrets detected in SKILL.md".into(),
-        ));
-    }
-    let clean_content = red.text;
+    let clean_content = redact_field(content, cfg.privacy_mode, "SKILL.md")?;
+    let clean_override = match name_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ov) => Some(redact_field(ov, cfg.privacy_mode, "skill name_override")?),
+        None => None,
+    };
+    let clean_author = if author.trim().is_empty() {
+        "agent".to_string()
+    } else {
+        redact_field(author.trim(), cfg.privacy_mode, "skill author")?
+    };
 
     let mut parsed = match parse_and_lint_skill_md(&clean_content) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(ov) = name_override.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ref ov) = clean_override {
                 // Allow caller-supplied name if SKILL.md lacked frontmatter name; record warning.
                 let synthetic = format!(
                     "---\nname: {ov}\ndescription: Draft skill proposal\n---\n\n{clean_content}"
@@ -521,19 +522,15 @@ pub fn skill_propose(
         }
     };
 
-    if let Some(ov) = name_override.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref ov) = clean_override {
         if !parsed.name.eq_ignore_ascii_case(ov) {
-            parsed.name = ov.to_string();
+            parsed.name = ov.clone();
         }
     }
 
     let package_hash = compute_package_hash(&parsed.name, &parsed.description, &clean_content);
     let now = now_ms();
-    let actor = if author.trim().is_empty() {
-        "agent"
-    } else {
-        author.trim()
-    };
+    let actor = clean_author.as_str();
 
     let existing_id = store
         .snapshot
@@ -665,11 +662,12 @@ pub fn skill_approve(
     }
     let skill_id = find_skill_id(&store.snapshot, id_or_name)?;
     let now = now_ms();
-    let actor_str = if actor.trim().is_empty() {
-        "admin"
+    let clean_actor = if actor.trim().is_empty() {
+        "admin".to_string()
     } else {
-        actor.trim()
+        redact_field(actor.trim(), cfg.privacy_mode, "skill actor")?
     };
+    let actor_str = clean_actor.as_str();
 
     let backup = store.snapshot.clone();
     let (updated_skill, approved_hash) = {
@@ -748,11 +746,12 @@ pub fn skill_revert(
     }
     let skill_id = find_skill_id(&store.snapshot, id_or_name)?;
     let now = now_ms();
-    let actor_str = if actor.trim().is_empty() {
-        "admin"
+    let clean_actor = if actor.trim().is_empty() {
+        "admin".to_string()
     } else {
-        actor.trim()
+        redact_field(actor.trim(), cfg.privacy_mode, "skill actor")?
     };
+    let actor_str = clean_actor.as_str();
 
     let backup = store.snapshot.clone();
     let (updated_skill, reverted_hash) = {

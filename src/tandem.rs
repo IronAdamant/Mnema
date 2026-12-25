@@ -58,22 +58,29 @@ impl TandemSyncReport {
 }
 
 /// Discover default read-only scan roots: current working directory (if it contains sibling
-/// Mem-Harness stores) plus every project directory under `~/.mem-harness/projects/*`.
+/// Mem-Harness stores and is neither `$HOME` nor a filesystem root) plus every project
+/// directory under `~/.mem-harness/projects/*`.
 pub fn default_scan_roots() -> Vec<PathBuf> {
-    let cwd = std::env::current_dir()
-        .ok()
-        .filter(|p| has_any_sibling_store(p));
+    let cwd = std::env::current_dir().ok().filter(|p| {
+        !crate::velum::root::is_home_dir(p)
+            && !crate::velum::root::is_filesystem_root(p)
+            && has_any_sibling_store(p)
+    });
     default_scan_roots_with_repo(cwd.as_deref())
 }
 
 /// Discover read-only scan roots given an explicit optional `active_repo` plus every project
-/// directory under `~/.mem-harness/projects/*`.
+/// directory under `~/.mem-harness/projects/*`. Never returns `$HOME` or a filesystem root.
 pub fn default_scan_roots_with_repo(active_repo: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = BTreeSet::new();
 
     if let Some(repo) = active_repo {
-        if repo.is_dir() && seen.insert(repo.to_path_buf()) {
+        if repo.is_dir()
+            && !crate::velum::root::is_home_dir(repo)
+            && !crate::velum::root::is_filesystem_root(repo)
+            && seen.insert(repo.to_path_buf())
+        {
             roots.push(repo.to_path_buf());
         }
     }
@@ -292,6 +299,32 @@ fn extract_first_heading_or_fallback(content: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
+/// Returns `true` if a Markdown note's YAML frontmatter marks it as superseded,
+/// deprecated, archived, retracted, expired, or otherwise inactive.
+pub(crate) fn is_inactive_frontmatter_note(content: &str) -> bool {
+    if let Some(status) = extract_frontmatter_field(content, "status") {
+        if matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "superseded"
+                | "deprecated"
+                | "archived"
+                | "retracted"
+                | "deleted"
+                | "expired"
+                | "obsolete"
+        ) {
+            return true;
+        }
+    }
+    if let Some(sup_by) = extract_frontmatter_field(content, "superseded_by") {
+        let v = sup_by.trim().to_ascii_lowercase();
+        if !v.is_empty() && !matches!(v.as_str(), "null" | "none" | "~" | "false") {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn scan_relatum_dir(
     base: &Path,
     project: &str,
@@ -313,6 +346,9 @@ pub(crate) fn scan_relatum_dir(
             *errors += 1;
             continue;
         };
+        if is_inactive_frontmatter_note(&text) {
+            continue;
+        }
         let rel = rel_posix_path(base, &path);
         let id = extract_frontmatter_field(&text, "id")
             .unwrap_or_else(|| rel.strip_suffix(".md").unwrap_or(&rel).to_string());
@@ -381,6 +417,14 @@ pub(crate) fn scan_libellus_dir(
             *errors += 1;
             continue;
         };
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && is_inactive_frontmatter_note(&text)
+        {
+            continue;
+        }
         let rel = rel_posix_path(base, &path);
         let title = extract_first_heading_or_fallback(&text, &rel);
         let canonical_ref = format!("libellus:{project}:{rel}");

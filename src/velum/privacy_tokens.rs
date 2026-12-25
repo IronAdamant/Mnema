@@ -58,7 +58,7 @@ fn try_match_pass2(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)
         b'A' => {
             if slice.len() >= 2 {
                 match slice[1] {
-                    b'K' | b'S' | b'B' => {
+                    b'K' | b'S' | b'B' | b'G' | b'N' | b'P' | b'R' => {
                         if let Some(m) = match_aws_key(bytes, i, limit) {
                             return Some(m);
                         }
@@ -72,7 +72,9 @@ fn try_match_pass2(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)
                         }
                     }
                     b'I' => {
-                        if let Some(m) = match_google_api_key(bytes, i, limit) {
+                        if let Some(m) = match_aws_key(bytes, i, limit)
+                            .or_else(|| match_google_api_key(bytes, i, limit))
+                        {
                             return Some(m);
                         }
                     }
@@ -151,6 +153,11 @@ fn try_match_pass2(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)
                             return Some(m);
                         }
                     }
+                    b'f' | b'F' | b'm' | b'M' => {
+                        if let Some(m) = match_url_credentials(bytes, i, limit) {
+                            return Some(m);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -195,8 +202,32 @@ fn try_match_pass2(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)
             }
         }
         b'w' => {
-            if slice.len() >= 2 && slice[1] == b'h' {
-                if let Some(m) = match_stripe_key(bytes, i, limit) {
+            if slice.len() >= 2 {
+                match slice[1] {
+                    b'h' => {
+                        if let Some(m) = match_stripe_key(bytes, i, limit) {
+                            return Some(m);
+                        }
+                    }
+                    b's' | b'S' => {
+                        if let Some(m) = match_url_credentials(bytes, i, limit) {
+                            return Some(m);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        b'f' | b'F' => {
+            if slice.len() >= 6 && matches!(slice[1], b't' | b'T') {
+                if let Some(m) = match_url_credentials(bytes, i, limit) {
+                    return Some(m);
+                }
+            }
+        }
+        b'W' => {
+            if slice.len() >= 5 && matches!(slice[1], b's' | b'S') {
+                if let Some(m) = match_url_credentials(bytes, i, limit) {
                     return Some(m);
                 }
             }
@@ -242,6 +273,11 @@ fn try_match_pass2(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)
             if let Some(m) = match_twilio_key(bytes, i, limit) {
                 return Some(m);
             }
+            if slice.len() >= 7 && matches!(slice[1], b'f' | b'F' | b'm' | b'M') {
+                if let Some(m) = match_url_credentials(bytes, i, limit) {
+                    return Some(m);
+                }
+            }
         }
         b'e' => {
             if let Some(m) = match_jwt(bytes, i, limit) {
@@ -251,6 +287,18 @@ fn try_match_pass2(bytes: &[u8], i: usize, limit: usize) -> Option<(Span, usize)
         b'l' => {
             if let Some(m) = match_linear_key(bytes, i, limit) {
                 return Some(m);
+            }
+            if slice.len() >= 7 && matches!(slice[1], b'd' | b'D') {
+                if let Some(m) = match_url_credentials(bytes, i, limit) {
+                    return Some(m);
+                }
+            }
+        }
+        b'L' => {
+            if slice.len() >= 7 && matches!(slice[1], b'd' | b'D') {
+                if let Some(m) = match_url_credentials(bytes, i, limit) {
+                    return Some(m);
+                }
             }
         }
         b'm' => {

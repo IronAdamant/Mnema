@@ -6,12 +6,14 @@ use std::collections::BTreeSet;
 
 use crate::config::MnemaConfig;
 use crate::embedder::Embedder;
-use crate::memory::{cosine_similarity, push_timeline_event, resolve_room_name, MemoryError};
+use crate::memory::{
+    cosine_similarity, push_timeline_event, redact_field, redact_tags, resolve_room_name,
+    MemoryError,
+};
 use crate::store::MnemaStore;
 use crate::types::{now_ms, DocChunk, DocumentRecord, StoreSnapshot};
 use crate::velum::crypto::{sha256_hex, uuid_v7};
 use crate::velum::json::JsonValue;
-use crate::velum::privacy::redact;
 
 /// Maximum permitted materialized path depth for hierarchical documents.
 pub const MAX_DOC_PATH_DEPTH: usize = 10;
@@ -294,36 +296,47 @@ pub fn doc_upsert(
         return Err(MemoryError::Storage("store is opened read-only".into()));
     }
 
-    let content_type = req
+    let content_type_raw = req
         .content_type
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("markdown")
-        .to_string();
+        .unwrap_or("markdown");
+    if content_type_raw.eq_ignore_ascii_case("skill") {
+        return Err(MemoryError::PolicyDenied(
+            "content_type 'skill' is isolated; manage skills via skill_propose".into(),
+        ));
+    }
+    let content_type = redact_field(content_type_raw, cfg.privacy_mode, "document content_type")?;
     if content_type.eq_ignore_ascii_case("skill") {
         return Err(MemoryError::PolicyDenied(
             "content_type 'skill' is isolated; manage skills via skill_propose".into(),
         ));
     }
 
-    let slug = normalize_slug(&req.slug)?;
-    let (path, depth) = validate_doc_path(&req.path)?;
+    let redacted_slug = redact_field(&req.slug, cfg.privacy_mode, "document slug")?;
+    let slug_input = if redacted_slug != req.slug {
+        redacted_slug.replace(['[', ']'], "")
+    } else {
+        redacted_slug
+    };
+    let slug = normalize_slug(&slug_input)?;
+    let redacted_path_raw = redact_field(&req.path, cfg.privacy_mode, "document path")?;
+    let (path, depth) = validate_doc_path(&redacted_path_raw)?;
     if req.title.trim().is_empty() {
         return Err(MemoryError::InvalidInput(
             "document title cannot be empty".into(),
         ));
     }
 
-    // Privacy scan before storage.
-    let red = redact(&req.content, cfg.privacy_mode)
-        .map_err(|e| MemoryError::PolicyDenied(format!("privacy scan failed: {e}")))?;
-    if red.rejected {
-        return Err(MemoryError::PolicyDenied(
-            "privacy_strict_rejected: secrets detected in document content".into(),
-        ));
-    }
-    let content = red.text;
+    // Privacy scan before storage across content, title, tags, and room.
+    let content = redact_field(&req.content, cfg.privacy_mode, "document content")?;
+    let title = redact_field(req.title.trim(), cfg.privacy_mode, "document title")?;
+    let redacted_tags = redact_tags(&req.tags, cfg.privacy_mode)?;
+    let redacted_room_raw = match req.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(redact_field(r, cfg.privacy_mode, "document room")?),
+        None => None,
+    };
 
     // Resolve update target vs global slug collision check.
     let existing_by_slug = store
@@ -358,15 +371,14 @@ pub fn doc_upsert(
 
     let mut clean_tags = Vec::new();
     let mut seen_tags = BTreeSet::new();
-    for t in &req.tags {
+    for t in &redacted_tags {
         let tr = t.trim();
         if !tr.is_empty() && seen_tags.insert(tr.to_string()) {
             clean_tags.push(tr.to_string());
         }
     }
 
-    let room = req
-        .room
+    let room = redacted_room_raw
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -384,7 +396,7 @@ pub fn doc_upsert(
         id: doc_id.clone(),
         slug: slug.clone(),
         path: path.clone(),
-        title: req.title.trim().to_string(),
+        title,
         content,
         content_type,
         tags: clean_tags,
