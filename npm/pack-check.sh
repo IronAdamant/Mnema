@@ -118,7 +118,7 @@ mv "$work/node_modules/@iron_adamant/package" "$work/node_modules/@iron_adamant/
 
 launcher="$work/node_modules/@iron_adamant/mnema/bin/mnema.js"
 help="$(node "$launcher" --help)"
-[[ "$help" == *"zero-dependency bitemporal semantic memory CLI"* ]]
+[[ "$help" == *"zero-dependency bitemporal memory CLI"* ]]
 
 mnema_tmp="$(mktemp -d)"
 req='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
