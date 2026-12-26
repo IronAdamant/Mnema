@@ -46,6 +46,7 @@ pub fn resolve_project_root(
             validate_root_path(&resolved, allow_home_root).map_err(|e| e.to_string())?;
             Ok(Some(resolved))
         }
+        Err(RootError::InvalidPath(_)) if !clean.exists() => Ok(Some(clean)),
         Err(other) => Err(other.to_string()),
     }
 }

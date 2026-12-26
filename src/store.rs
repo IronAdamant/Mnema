@@ -679,7 +679,15 @@ impl MnemaStore {
 // ============================================================================
 
 fn is_transient_fs_os_error(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    #[cfg(windows)]
+    {
+        e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 fn is_retryable_lock_error(err: &str) -> bool {

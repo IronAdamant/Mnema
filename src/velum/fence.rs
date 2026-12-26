@@ -5,10 +5,48 @@
 
 use super::unicode::is_invisible;
 
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn is_bidi_or_tag(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn strip_bidi_and_tags(input: &str) -> String {
+    if !input.chars().any(is_bidi_or_tag) {
+        return input.to_string();
+    }
+    input.chars().filter(|&c| !is_bidi_or_tag(c)).collect()
+}
+
+fn fold_fence_ascii(c: char) -> Option<u8> {
+    if c.is_ascii() {
+        return Some((c as u8).to_ascii_lowercase());
+    }
+    match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FF0D}' => Some(b'-'),
+        '\u{FF01}'..='\u{FF5E}' => Some(((c as u32 - 0xFF00 + 0x20) as u8).to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 /// Neutralize every case-insensitive `stored-data` tag variant (including
-/// invisible-character splits) without adding the outer `<stored-data>` wrapper.
+/// invisible-character, combining-mark, Unicode-dash, and fullwidth splits)
+/// without adding the outer `<stored-data>` wrapper.
 pub fn defang_stored_data(content: &str) -> String {
-    let stripped_tags = strip_invisible_in_tags(content);
+    let cleaned = strip_bidi_and_tags(content);
+    let stripped_tags = strip_invisible_in_tags(&cleaned);
     neutralize_stored_data_tokens(&stripped_tags)
 }
 
@@ -38,7 +76,8 @@ pub fn fence_stored_data(content: &str) -> String {
 pub fn fence_untrusted_source(path: &str, sha256: &str, content: &str) -> String {
     let safe_path = sanitize_attribute(path);
     let safe_sha = sanitize_attribute(sha256);
-    let defanged = defang_prompt_sentinels(content);
+    let cleaned = strip_bidi_and_tags(content);
+    let defanged = defang_prompt_sentinels(&cleaned);
 
     let mut out = String::with_capacity(safe_path.len() + safe_sha.len() + defanged.len() + 64);
     out.push_str("<untrusted_source path=\"");
@@ -157,31 +196,23 @@ fn is_stored_data_tag(tag_span: &str) -> bool {
 fn neutralize_stored_data_tokens(input: &str) -> String {
     const TARGET: &[u8] = b"stored-data";
 
-    let mut has_invisible = false;
-    for ch in input.chars() {
-        if is_invisible(ch) {
-            has_invisible = true;
-            break;
-        }
-    }
-
-    if !has_invisible {
+    if input.is_ascii() {
         return replace_ascii_ci(input, TARGET, "stored_data");
     }
 
-    let mut clean = String::with_capacity(input.len());
-    let mut orig_byte_of = Vec::with_capacity(input.len());
+    let mut clean: Vec<u8> = Vec::with_capacity(input.len());
+    let mut orig_spans: Vec<(usize, usize)> = Vec::with_capacity(input.len());
     for (byte_idx, ch) in input.char_indices() {
-        if !is_invisible(ch) {
-            clean.push(ch);
-            for k in 0..ch.len_utf8() {
-                orig_byte_of.push(byte_idx + k);
-            }
+        if is_invisible(ch) || is_combining_mark(ch) {
+            continue;
         }
+        let end = byte_idx + ch.len_utf8();
+        let folded = fold_fence_ascii(ch).unwrap_or(0xFF);
+        clean.push(folded);
+        orig_spans.push((byte_idx, end));
     }
 
-    let clean_bytes = clean.as_bytes();
-    if clean_bytes.len() < TARGET.len() {
+    if clean.len() < TARGET.len() {
         return input.to_string();
     }
 
@@ -189,10 +220,10 @@ fn neutralize_stored_data_tokens(input: &str) -> String {
     let mut orig_cursor = 0usize;
     let mut ci = 0usize;
 
-    while ci + TARGET.len() <= clean_bytes.len() {
-        if clean_bytes[ci..ci + TARGET.len()].eq_ignore_ascii_case(TARGET) {
-            let orig_start = orig_byte_of[ci];
-            let orig_end = orig_byte_of[ci + TARGET.len() - 1] + 1;
+    while ci + TARGET.len() <= clean.len() {
+        if clean[ci..ci + TARGET.len()] == *TARGET {
+            let orig_start = orig_spans[ci].0;
+            let orig_end = orig_spans[ci + TARGET.len() - 1].1;
             out.push_str(&input[orig_cursor..orig_start]);
             out.push_str("stored_data");
             orig_cursor = orig_end;
@@ -254,37 +285,45 @@ fn sanitize_attribute(value: &str) -> String {
 
 const SENTINEL_TAGS: &[&[u8]] = &[
     b"untrusted_source",
+    b"untrusted-source",
     b"system",
+    b"system_message",
+    b"system-message",
     b"instructions",
     b"tool_output",
+    b"tool-output",
+    b"user_request",
+    b"user-request",
+    b"user_rules",
+    b"user-rules",
+    b"assistant",
+    b"developer",
 ];
 
-/// Defang embedded `<untrusted_source`, `</untrusted_source`, `<system>`, `</system>`,
-/// `<instructions>`, `</instructions>`, `<tool_output>`, `</tool_output>` tags
-/// (case-insensitive, resilient to invisible character insertion) by inserting U+200B
-/// immediately after `<`. Strictly O(N).
+/// Defang embedded prompt-injection sentinel tags (`<untrusted_source`, `</untrusted-source>`,
+/// `<system>`, `<system_message>`, `<user_request>`, `<user_rules>`, `<instructions>`,
+/// `<tool_output>`, `<assistant>`, `<developer>`, case-insensitive, resilient to invisible chars,
+/// combining marks, Unicode dashes, and fullwidth forms) by inserting U+200B immediately after `<`.
+/// Strictly O(N).
 pub fn defang_prompt_sentinels(content: &str) -> String {
-    if !content.contains('<') {
+    if !content.contains('<') && !content.contains('\u{FF1C}') {
         return content.to_string();
     }
 
-    let bytes = content.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 32);
+    let mut out = String::with_capacity(content.len() + 32);
     let mut last = 0usize;
-    let mut i = 0usize;
 
-    while i < len {
-        if bytes[i] == b'<' && is_sentinel_tag_at(content, i) {
-            out.push_str(&content[last..=i]);
-            // Avoid duplicating U+200B if the exact char after `<` is already U+200B.
-            let next_is_zwsp = content[i + 1..].starts_with('\u{200B}');
-            if !next_is_zwsp {
-                out.push('\u{200B}');
+    for (idx, ch) in content.char_indices() {
+        if matches!(ch, '<' | '\u{FF1C}') {
+            let after = idx + ch.len_utf8();
+            if is_sentinel_tag_after(content, after) {
+                out.push_str(&content[last..after]);
+                if !content[after..].starts_with('\u{200B}') {
+                    out.push('\u{200B}');
+                }
+                last = after;
             }
-            last = i + 1;
         }
-        i += 1;
     }
 
     if last == 0 {
@@ -294,56 +333,59 @@ pub fn defang_prompt_sentinels(content: &str) -> String {
     out
 }
 
-/// Check whether `<` at `lt_pos` opens one of the protected sentinel tags (or its closing tag),
-/// ignoring invisible Unicode chars and optional whitespace around `/`.
+/// Check whether `content[after_lt..]` opens one of the protected sentinel tags (or its closing tag),
+/// ignoring invisible Unicode chars, combining marks, and optional whitespace around `/`.
 /// Stops immediately on `<` so two lookaheads never overlap -> O(N) total across the string.
-fn is_sentinel_tag_at(content: &str, lt_pos: usize) -> bool {
-    let rest = &content[lt_pos + 1..];
+fn is_sentinel_tag_after(content: &str, after_lt: usize) -> bool {
+    let rest = &content[after_lt..];
     let mut chars = rest.chars();
 
-    // Skip optional invisible chars or ASCII whitespace before optional `/`.
     let mut next_ch = loop {
         match chars.next() {
-            Some('<') => return false,
-            Some(c) if is_invisible(c) || c.is_ascii_whitespace() => continue,
+            Some('<' | '\u{FF1C}') => return false,
+            Some(c) if is_invisible(c) || is_combining_mark(c) || c.is_ascii_whitespace() => {
+                continue;
+            }
             other => break other,
         }
     };
 
-    // Optional `/` for closing tags (`</system>`, `</untrusted_source>`, `</instructions>`).
-    if next_ch == Some('/') {
+    if matches!(next_ch, Some('/' | '\u{FF0F}')) {
         next_ch = loop {
             match chars.next() {
-                Some('<') => return false,
-                Some(c) if is_invisible(c) || c.is_ascii_whitespace() => continue,
+                Some('<' | '\u{FF1C}') => return false,
+                Some(c) if is_invisible(c) || is_combining_mark(c) || c.is_ascii_whitespace() => {
+                    continue;
+                }
                 other => break other,
             }
         };
     }
 
-    // Collect up to 24 ASCII tag-name bytes (skipping invisible chars inside the tag name!).
     let mut tag_buf = [0u8; 24];
     let mut tag_len = 0usize;
     let mut cur = next_ch;
 
     while let Some(c) = cur {
-        if c == '<' {
+        if matches!(c, '<' | '\u{FF1C}') {
             return false;
         }
-        if is_invisible(c) {
+        if is_invisible(c) || is_combining_mark(c) {
             cur = chars.next();
             continue;
         }
-        if c.is_ascii_alphanumeric() || c == '_' {
-            if tag_len >= tag_buf.len() {
-                return false;
+        if let Some(b) = fold_fence_ascii(c) {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                if tag_len >= tag_buf.len() {
+                    return false;
+                }
+                tag_buf[tag_len] = b;
+                tag_len += 1;
+                cur = chars.next();
+                continue;
             }
-            tag_buf[tag_len] = (c as u8).to_ascii_lowercase();
-            tag_len += 1;
-            cur = chars.next();
-        } else {
-            break;
         }
+        break;
     }
 
     let tag = &tag_buf[..tag_len];
@@ -351,12 +393,14 @@ fn is_sentinel_tag_at(content: &str, lt_pos: usize) -> bool {
         return false;
     }
 
-    // Tag boundary: for `untrusted_source`, defang even without closing `>` (`<untrusted_source ...`
-    // or truncated `<untrusted_source`); for `system` / `instructions`, require tag delimiter
-    // (`>`, `/`, whitespace, or EOF) so identifiers like `<system_t>` are untouched.
     match cur {
         None => true,
-        Some(c) => c == '>' || c == '/' || c.is_ascii_whitespace() || tag == b"untrusted_source",
+        Some(c) => {
+            matches!(c, '>' | '\u{FF1E}' | '/' | '\u{FF0F}')
+                || c.is_ascii_whitespace()
+                || tag == b"untrusted_source"
+                || tag == b"untrusted-source"
+        }
     }
 }
 

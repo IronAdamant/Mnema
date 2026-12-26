@@ -244,8 +244,13 @@ fn kill_process_tree(pid: u32, child: Option<&mut Child>) {
     #[cfg(unix)]
     {
         let pgid_arg = format!("-{pid}");
-        let mut cmd = Command::new("kill");
-        cmd.args(["-KILL", &pgid_arg]);
+        let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "/usr/bin/kill"
+        };
+        let mut cmd = Command::new(kill_bin);
+        cmd.env_clear().args(["-KILL", &pgid_arg]);
         run_kill_helper_bounded(cmd, Duration::from_millis(300));
     }
     if let Some(c) = child {
@@ -415,6 +420,11 @@ pub fn run_with_deadline(
         if !stdin_ok || !out_eof || !err_eof {
             // Child exited early while a descendant still held a pipe open past deadline.
             timed_out = true;
+            kill_process_tree(pid, None);
+        } else {
+            // Unconditionally reap any detached descendants remaining in the child's
+            // process group on Unix even when stdio closed cleanly on child exit.
+            #[cfg(unix)]
             kill_process_tree(pid, None);
         }
         (out, err)
