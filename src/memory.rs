@@ -614,23 +614,26 @@ pub(crate) fn deprecate_target_preserving_valid_until(
     reason: String,
     now: i64,
 ) {
+    // Keep deprecation strictly after creation so bitemporal `at_ms = created_at_ms`
+    // queries remain deterministic even when remember + forget occur in the same ms.
+    let eff_now = now.max(target.created_at_ms.saturating_add(1));
     if !target.deprecated {
         target.deprecated = true;
         target.deprecate_reason = Some(reason);
-        target.deprecated_at_ms = Some(now);
+        target.deprecated_at_ms = Some(eff_now);
         if !target.caller_valid_until_set {
-            target.valid_until_ms = Some(now);
+            target.valid_until_ms = Some(eff_now);
         }
     } else {
         // Already deprecated (e.g. superseded): never re-stamp deprecated_at_ms or valid_until_ms!
         if target.deprecated_at_ms.is_none() {
-            target.deprecated_at_ms = Some(now);
+            target.deprecated_at_ms = Some(eff_now);
         }
         if !target.caller_valid_until_set && target.valid_until_ms.is_none() {
             target.valid_until_ms = target.deprecated_at_ms;
         }
     }
-    target.updated_at_ms = now;
+    target.updated_at_ms = eff_now;
 }
 
 /// Store a new bitemporal memory with privacy redaction, tombstone enforcement, native `[write_policy]`,
